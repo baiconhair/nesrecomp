@@ -579,7 +579,11 @@ uint8_t apu_read_status(void) {
  * the frame + DMC IRQs are cycle-accurate and NMI-independent.
  * (ring + integration state declared above apu_init.) */
 
+static uint64_t s_apu_samples_pushed = 0;
+uint64_t apu_get_samples_pushed(void) { return s_apu_samples_pushed; }
+
 static void ring_push(int16_t s) {
+    s_apu_samples_pushed++;
     int nh = (s_ring_head + 1) & (APU_RING_SIZE - 1);
     if (nh == s_ring_tail)               /* full: drop oldest (smoke/turbo never drain) */
         s_ring_tail = (s_ring_tail + 1) & (APU_RING_SIZE - 1);

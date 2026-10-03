@@ -2133,10 +2133,21 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--benchmark-breakdown") == 0) s_benchmark_breakdown = 1;
         else {
             /* Offer remaining args to the game-specific handler */
-            const char *val = (i+1 < argc && argv[i+1][0] != '-') ? argv[i+1] : NULL;
+            const char *val = (i+1 < argc && (argv[i+1][0] != '-' || strcmp(argv[i+1], "-") == 0)) ? argv[i+1] : NULL;
             if (game_handle_arg(argv[i], val)) {
                 if (val) i++; /* game consumed the value */
             }
+        }
+    }
+
+    {
+        int oc_pct = g_nes_config.no_slowdown ? g_nes_config.overclock_pct : 0;
+        const char *oc_env = getenv("NESRECOMP_OVERCLOCK");
+        if (oc_env && *oc_env) oc_pct = atoi(oc_env);
+        runtime_set_overclock_pct(oc_pct);
+        if (runtime_get_overclock_pct() > 0) {
+            uint32_t bonus = (uint32_t)((uint64_t)29781 * (uint32_t)runtime_get_overclock_pct() / 100u);
+            printf("[Runner] No-slowdown: +%u cycles/frame (%d%%)\n", bonus, runtime_get_overclock_pct());
         }
     }
 

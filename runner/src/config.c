@@ -59,6 +59,7 @@ NesConfig g_nes_config = {
     /*netplay*/ "Player", "ws://netplay.technicallycomputers.ca:8765",
     /*hdpack_enabled*/ 1, /*hdpack_dir*/ "",  /* on by default; loads <exe>/hdpack if present */
     {{0}}, {-1, -1, -1, -1},
+    /*no_slowdown*/ 0, /*overclock_pct*/ 100,
 };
 
 void config_set_defaults(NesConfig *c) {
@@ -71,6 +72,7 @@ void config_set_defaults(NesConfig *c) {
         "Player", "ws://netplay.technicallycomputers.ca:8765",
         1, "",
         {{0}}, {-1, -1, -1, -1},
+        0, 100,
     };
     if (c) *c = d;
 }
@@ -140,6 +142,8 @@ void config_load(const char *path) {
         else if (!strcmp(key, "HdPackEnabled")) g_nes_config.hdpack_enabled = val ? 1 : 0;
         else if (!strcmp(key, "HdPackDir"))
             snprintf(g_nes_config.hdpack_dir, sizeof(g_nes_config.hdpack_dir), "%s", valstr);
+        else if (!strcmp(key, "NoSlowdown"))       g_nes_config.no_slowdown   = val ? 1 : 0;
+        else if (!strcmp(key, "OverclockPercent")) g_nes_config.overclock_pct = clampi(val, 0, 400);
     }
     fclose(f);
     /* Player 2 no longer has a second keyboard layout. Treat legacy keyboard
@@ -178,5 +182,8 @@ void config_save(const char *path) {
     fprintf(f, "SkipLauncher = %d\n",  c->skip_launcher);
     fprintf(f, "NetplayPlayerName = %s\n", c->netplay_player_name);
     fprintf(f, "NetplayLobbyUrl = %s\n", c->netplay_lobby_url);
+    fprintf(f, "[Enhancements]\n");
+    fprintf(f, "NoSlowdown = %d\n",       c->no_slowdown);
+    fprintf(f, "OverclockPercent = %d\n", c->overclock_pct);
     fclose(f);
 }

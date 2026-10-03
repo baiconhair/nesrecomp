@@ -42,6 +42,10 @@ typedef struct {
     char hdpack_dir[512];  /* pack folder; "" = default <exe>/hdpack */
     char player_gamepad_guid[4][40]; /* persisted device preference */
     int player_gamepad_instance[4]; /* launcher selection, session only; -1 auto */
+
+    /* Enhancements */
+    int no_slowdown;                 /* 0 off, 1 on; default 0 */
+    int overclock_pct;               /* 0..400 percent; default 100 */
 } NesConfig;
 
 extern NesConfig g_nes_config;

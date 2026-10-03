@@ -602,6 +602,20 @@ static int      s_odd_frame    = 0;    /* toggles each frame (odd-frame dot skip
 static int      s_dot_debt     = 0;    /* leftover dots (0..2) carried across frames */
 static uint32_t s_frame_budget = OPS_PER_FRAME;  /* current frame's integer cycle target */
 
+/* No-slowdown overclock: post-NMI "frozen time" window. Cycles executed while
+ * s_oc_free > 0 advance the CPU only — no APU/mapper/PPU/frame-clock progress —
+ * so the game gets extra CPU per frame without altering A/V timing. 0 = off. */
+static uint32_t s_oc_extra = 0;       /* configured bonus cycles per frame */
+static uint32_t s_oc_free  = 0;       /* remaining bonus in the current frame */
+static uint64_t s_oc_used_total = 0;  /* diagnostics */
+void runtime_set_overclock_pct(int pct) {
+    if (pct < 0) pct = 0; if (pct > 400) pct = 400;
+    s_oc_extra = (uint32_t)((uint64_t)OPS_PER_FRAME * (uint32_t)pct / 100u);
+    if (!s_oc_extra) s_oc_free = 0;
+}
+int      runtime_get_overclock_pct(void) { return (int)(((uint64_t)s_oc_extra * 100u + (OPS_PER_FRAME / 2)) / OPS_PER_FRAME); }
+uint64_t runtime_get_overclock_used(void) { return s_oc_used_total; }
+
 static inline uint8_t nes_ppumask_to_runner(uint8_t val) {
     /* Both layouts are native: BG=0x08, sprites=0x10, left enables=0x02/0x04.
      * Preserve greyscale and emphasis bits as well. */
@@ -1124,6 +1138,18 @@ void maybe_trigger_vblank(int cycles) {
         const char *e = getenv("NESRECOMP_DOT_CLOCK");
         s_dotclock = (e && *e) ? (*e != '0') : 1;   /* default ON */
         s_frame_budget = next_frame_budget();
+        const char *oc = getenv("NESRECOMP_OVERCLOCK");
+        if (oc && *oc) runtime_set_overclock_pct(atoi(oc));
+    }
+
+    if (s_oc_free) {
+        uint32_t c = (cycles > 0) ? (uint32_t)cycles : 1;
+        c += (uint32_t)runtime_take_oam_dma_stall();  /* DMA inside frozen time is free */
+        c += (uint32_t)apu_take_dmc_stall();
+        s_oc_free = (c >= s_oc_free) ? 0 : s_oc_free - c;
+        s_oc_used_total += c;
+        maybe_deliver_irq();      /* already-pending IRQs still deliverable */
+        return;
     }
 
     /* Drive the APU frame-counter IRQ on the CPU-cycle stream (NMI-independent),
@@ -1253,6 +1279,7 @@ void maybe_trigger_vblank(int cycles) {
          * skipped, but this is still a video frame the oracle counts — emit the
          * trace here (cycle-indexed) so NMI-off frames stay represented. */
         if (g_ppuctrl & 0x80) {
+            s_oc_free = s_oc_extra;
             s_dbg_nmi_fires++;
             nes_vblank_callback();
         } else {
@@ -1330,6 +1357,7 @@ void maybe_fire_pending_vblank(void) {
     g_ppuctrl_hud     = g_ppuctrl & 0x38;
 
     if (g_ppuctrl & 0x80) {
+        s_oc_free = s_oc_extra;
         s_dbg_nmi_fires++;
         nes_vblank_callback();
     } else if (s_vblank_depth > 1) {
@@ -2268,6 +2296,7 @@ int runtime_set_state_blob(const uint8_t *buf, int len) {
     s_frame_start_sy = s.frame_start_sy;
     s_frame_start_t = s.frame_start_t;
     s_frame_start_frame = s.frame_start_frame;
+    s_oc_free = 0;
     return 1;
 }
 
@@ -3591,7 +3620,7 @@ void runtime_session_reset(void) {
     s_ppu_t=0;s_ppu_fine_x=0;s_ppu_v_at_2006=0;s_ppu_v_write_epoch=0;
     s_scroll_2005_complete=0;s_visible_frame_valid=0;s_visible_frame_frame=0;
     g_controller1_buttons=g_controller2_buttons=0;s_ctrl1_shift=s_ctrl2_shift=0;s_ctrl1_strobe=false;
-    s_vblank_depth=0;s_interrupt_epoch=0;s_ops_count=0;s_oam_dma_stall=0;
+    s_vblank_depth=0;s_interrupt_epoch=0;s_ops_count=0;s_oam_dma_stall=0;s_oc_free=0;
     /* s_dotclock back to "unqueried": its first-use init also computes the
      * first dot-accurate budget and advances s_odd_frame/s_dot_debt, so a
      * cold boot in a process that already ran a machine (a netplay rematch)

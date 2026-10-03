@@ -232,6 +232,49 @@ static int rom_has_battery(const char *path) {
 }
 #endif
 
+/* Launcher Settings dialog (No-Slowdown and display/audio toggle) */
+static void launcher_settings_dialog(const char *arg) {
+    if (arg && *arg) {
+        if (strcmp(arg, "1") == 0 || strcasecmp(arg, "on") == 0 || strcasecmp(arg, "enable") == 0 || strcasecmp(arg, "true") == 0) {
+            g_nes_config.no_slowdown = 1;
+        } else if (strcmp(arg, "0") == 0 || strcasecmp(arg, "off") == 0 || strcasecmp(arg, "disable") == 0 || strcasecmp(arg, "false") == 0) {
+            g_nes_config.no_slowdown = 0;
+        } else if (strcasecmp(arg, "toggle") == 0) {
+            g_nes_config.no_slowdown = !g_nes_config.no_slowdown;
+        } else {
+            fprintf(stderr, "[Launcher] Unknown setting option: %s (expected 1, 0, on, off, or toggle)\n", arg);
+            return;
+        }
+        config_save(config_path());
+        printf("[Launcher] Settings updated: NoSlowdown=%d\n", g_nes_config.no_slowdown);
+        return;
+    }
+
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "zenity --list --checklist --title=\"Launcher Settings\" "
+             "--column=\"Active\" --column=\"Setting\" --column=\"Description\" "
+             "%s \"No-Slowdown Mode\" \"Eliminate lag frames via extra CPU cycles\" "
+             "2>/dev/null",
+             g_nes_config.no_slowdown ? "TRUE" : "FALSE");
+    FILE *p = popen(cmd, "r");
+    if (p) {
+        char buf[256];
+        buf[0] = '\0';
+        char *got = fgets(buf, sizeof(buf), p);
+        int rc = pclose(p);
+        if (rc == 0) {
+            g_nes_config.no_slowdown = (got && strstr(buf, "No-Slowdown") != NULL) ? 1 : 0;
+            config_save(config_path());
+            printf("[Launcher] Settings updated: NoSlowdown=%d\n", g_nes_config.no_slowdown);
+            return;
+        }
+    }
+    printf("[Launcher] Settings:\n");
+    printf("  NoSlowdown = %d (OverclockPercent = %d)\n",
+           g_nes_config.no_slowdown, g_nes_config.overclock_pct);
+}
+
 /* ---- main ---- */
 
 /* ---- Crash handler (Windows SEH + VEH) ---- */
@@ -393,6 +436,14 @@ int main(int argc, char *argv[]) {
      * absent). The shared launcher edits them; the runner honors them. */
     config_load(config_path());
 
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--settings") == 0) {
+            const char *opt = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[i + 1] : NULL;
+            launcher_settings_dialog(opt);
+            return 0;
+        }
+    }
+
     int gui_resolved = 0;
     int returning_to_lobby = 0;
 #ifdef RECOMP_LAUNCHER
@@ -419,6 +470,9 @@ reopen_recomp_launcher:
             ls.linear_filter  = g_nes_config.linear_filter;
             ls.renderer       = g_nes_config.renderer;
             ls.widescreen     = g_nes_config.widescreen;
+#ifdef RECOMP_LAUNCHER_HAS_NO_SLOWDOWN
+            ls.no_slowdown    = g_nes_config.no_slowdown;
+#endif
             ls.enable_audio   = 1;    /* NES audio is always on; volume gates it */
             ls.volume         = g_nes_config.volume;
             ls.player_src[0]  = g_nes_config.player_src[0];
@@ -544,6 +598,9 @@ reopen_recomp_launcher:
                 g_nes_config.linear_filter  = ls.linear_filter;
                 g_nes_config.renderer       = ls.renderer;
                 g_nes_config.widescreen     = ls.widescreen;
+#ifdef RECOMP_LAUNCHER_HAS_NO_SLOWDOWN
+                g_nes_config.no_slowdown    = ls.no_slowdown;
+#endif
                 g_nes_config.volume         = ls.volume;
                 g_nes_config.player_src[0]  = ls.player_src[0];
                 g_nes_config.player_src[1]  = ls.player_src[1];

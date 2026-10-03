@@ -640,3 +640,8 @@ extern char g_exe_dir[260];  /* set once at startup by launcher */
 
 /* ---- Logger ---- */
 void log_on_change(const char *label, uint32_t value);
+
+/* ---- No-slowdown overclock ---- */
+void     runtime_set_overclock_pct(int pct);
+int      runtime_get_overclock_pct(void);
+uint64_t runtime_get_overclock_used(void);
