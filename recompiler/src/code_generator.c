@@ -951,6 +951,24 @@ static bool native_entry_decode_valid(const NESRom *rom, const GameConfig *cfg,
             }
             if (skipped_trampoline_payload)
                 continue;
+            for (int ti = 0; ti < cfg->absorb_jsr_ret_count; ti++) {
+                if (target == cfg->absorb_jsr_rets[ti] || resolved == cfg->absorb_jsr_rets[ti]) {
+                    pc = (uint16_t)(pc + 5);
+                    skipped_trampoline_payload = true;
+                    break;
+                }
+            }
+            if (skipped_trampoline_payload)
+                continue;
+            for (int ti = 0; ti < cfg->inline_pointer_count; ti++) {
+                if (target == cfg->inline_pointers[ti].addr || resolved == cfg->inline_pointers[ti].addr) {
+                    pc = (uint16_t)(pc + 5);
+                    skipped_trampoline_payload = true;
+                    break;
+                }
+            }
+            if (skipped_trampoline_payload)
+                continue;
             for (int ti = 0; ti < cfg->inline_dispatch_count; ti++) {
                 /* Bytes following this JSR are an inline address table, not a
                  * linear instruction stream. Code generation has a dedicated
@@ -3055,7 +3073,7 @@ static int emit_instruction(FILE *f, const NESRom *rom, int bank,
                      * Same consumption model as inline_pointer (also returns
                      * 5). Non-trivial-bank mappers keep the old fall-through:
                      * window boundaries could leave label_site5 unemitted. */
-                    if (rom->mapper != 4 && rom->mapper != 40) {
+                    if (rom->mapper != 40) {
                         fprintf(f, "nes_cpu_instruction_boundary(0x%04X, 1); goto label_%04X; return;\n",
                                 (uint16_t)(pc + 2), (uint16_t)(pc + 5));
                         return 5;
@@ -3687,6 +3705,12 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
                 }
                 for (int _ti = 0; _ti < cfg->inline_pointer_count; _ti++) {
                     if (_tgt == cfg->inline_pointers[_ti].addr) {
+                        sz = 5;
+                        break;
+                    }
+                }
+                for (int _ti = 0; _ti < cfg->absorb_jsr_ret_count; _ti++) {
+                    if (_tgt == cfg->absorb_jsr_rets[_ti]) {
                         sz = 5;
                         break;
                     }

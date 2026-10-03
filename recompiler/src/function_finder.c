@@ -436,6 +436,12 @@ void scan_function_boundaries(const NESRom *rom, uint16_t start_addr,
                     break;
                 }
             }
+            for (int ti = 0; ti < cfg->absorb_jsr_ret_count; ti++) {
+                if (target == cfg->absorb_jsr_rets[ti]) {
+                    sz = 5;
+                    break;
+                }
+            }
             for (int ti = 0; ti < cfg->nop_jsr_count; ti++) {
                 if (target == cfg->nop_jsrs[ti]) {
                     sz = 3;
@@ -1314,6 +1320,17 @@ static int walk_function(const NESRom *rom, FunctionList *list,
                 }
                 if (ipp) {
                     add_function_propagated(list, ipp->addr, resolve_bank_for_addr(rom, switchable_bank, ipp->addr), walk_source_flags);
+                    pc += 5; continue;
+                }
+            }
+            /* Check absorb_jsr_ret: skip 2 inline bytes after JSR */
+            {
+                bool is_absorb = false;
+                for (int ti = 0; ti < cfg->absorb_jsr_ret_count; ti++) {
+                    if (target == cfg->absorb_jsr_rets[ti]) { is_absorb = true; break; }
+                }
+                if (is_absorb) {
+                    add_function_propagated(list, target, resolve_bank_for_addr(rom, switchable_bank, target), walk_source_flags);
                     pc += 5; continue;
                 }
             }
