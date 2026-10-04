@@ -2307,21 +2307,16 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
             rc.source_rate = 44100.0;
             rc.host_rate   = (double)got.freq;
             /* Video-paced bursts (~100 ms swing) plus the carry-accumulator
-             * push variance need a moderately deep target; 40 ms holds the
-             * ring near its steady state without starving the callback. */
-            rc.target_ms   = 40.0;
+             * push variance need a moderately deep target; 70 ms holds the
+             * ring near its steady state without starving the callback.
+             * Keep preroll matching target so startup begins with zero error,
+             * avoiding overshoot into underrun. Disable stretch_enable to avoid
+             * buzzing/crackling loop artifacts during transient starvation. */
+            rc.target_ms   = 70.0;
             rc.ring_ms     = 250.0;
-            /* Allow up to +/-3% ratio correction so the controller can track a
-             * real producer/consumer clock mismatch and hold the fill at target
-             * instead of drifting toward underrun/overflow. Only the steady-state
-             * offset is continuous; for matched clocks it sits near 0. */
-            rc.max_correction = 0.03;
-            /* Phase-1 boot pre-roll: prime the ring to ~200 ms before playback so
-             * the cold-start hitch (JIT warm-up / first audio bursts) is concealed.
-             * The added latency is irrelevant pre-gameplay; the servo drains the
-             * excess down to target_ms over time. Underrun time-stretch concealment
-             * (stretch_enable) is on by default via rab_config_defaults. */
-            rc.preroll_ms = 200.0;
+            rc.max_correction = 0.025;
+            rc.preroll_ms  = 70.0;
+            rc.stretch_enable = 0;
             s_bridge_ready = (rab_init(&s_bridge, &rc) == 0);
             SDL_PauseAudioDevice(s_audio_dev, 0); /* start playback */
             printf("[APU] Audio device opened: %d Hz, %d ch  (bridge=%s, target=%.0fms)\n",

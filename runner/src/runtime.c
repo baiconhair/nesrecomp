@@ -1279,9 +1279,9 @@ void maybe_trigger_vblank(int cycles) {
          * skipped, but this is still a video frame the oracle counts — emit the
          * trace here (cycle-indexed) so NMI-off frames stay represented. */
         if (g_ppuctrl & 0x80) {
-            s_oc_free = s_oc_extra;
             s_dbg_nmi_fires++;
             nes_vblank_callback();
+            s_oc_free = s_oc_extra;
         } else {
             nes_cosim_emit_boundary();
         }
@@ -1357,9 +1357,9 @@ void maybe_fire_pending_vblank(void) {
     g_ppuctrl_hud     = g_ppuctrl & 0x38;
 
     if (g_ppuctrl & 0x80) {
-        s_oc_free = s_oc_extra;
         s_dbg_nmi_fires++;
         nes_vblank_callback();
+        s_oc_free = s_oc_extra;
     } else if (s_vblank_depth > 1) {
         g_ram[0x1A] = 1;
     } else {
