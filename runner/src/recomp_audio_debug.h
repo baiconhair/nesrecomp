@@ -76,6 +76,11 @@ int    recomp_audio_synth_mode(void);
 void   recomp_audio_synth_fill(int mode, int16_t *out, int frames, int channels,
                                double rate, uint64_t *sample_pos);
 
+/* Diagnostics hooks (implemented by runner) */
+uint64_t recomp_audio_diag_apu_starve(void);
+uint64_t recomp_audio_diag_delta_outliers(void);
+uint64_t recomp_audio_diag_nmi_off(void);
+
 #ifdef __cplusplus
 }
 #endif
@@ -362,6 +367,9 @@ int recomp_audio_debug_dump(double seconds, const char *dir) {
                     (unsigned long long)t->zero_run_max, (unsigned long long)t->repeat_frames);
         }
         fprintf(fs, "events_total=%llu\n", (unsigned long long)rad__ev_written);
+        fprintf(fs, "apu_starve_events=%llu\n", (unsigned long long)recomp_audio_diag_apu_starve());
+        fprintf(fs, "delta_outliers=%llu\n", (unsigned long long)recomp_audio_diag_delta_outliers());
+        fprintf(fs, "nmi_off_boundaries=%llu\n", (unsigned long long)recomp_audio_diag_nmi_off());
         fclose(fs);
     }
     RAD_UNLOCK();

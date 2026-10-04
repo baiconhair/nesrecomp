@@ -11,6 +11,7 @@
  */
 #include "apu.h"
 #include "apu_shadow.h"
+#include "recomp_audio_debug.h"
 #include <string.h>
 #include <stdbool.h>
 
@@ -183,7 +184,21 @@ static float   s_t0_acc[APU_T0_CHANNELS];
 static int16_t s_t0_ring[APU_T0_CHANNELS][APU_RING_SIZE];
 static int16_t s_t0_frame[APU_T0_CHANNELS][APU_T0_FRAME_MAX];
 static int     s_timer_periods_ready;
-int recomp_audio_debug_enabled(void); /* impl lives in main_runner.c (recomp_audio_debug.h) */
+
+/* Authentic NES hardware high-pass filter chain (cascade of 90 Hz and 440 Hz 1st-order IIR HPFs)
+ * a1 = exp(-2*pi*90/44100)  ~= 0.9872584f
+ * a2 = exp(-2*pi*440/44100) ~= 0.9392334f */
+static const float s_hpf_a1 = 0.9872584f;
+static const float s_hpf_a2 = 0.9392334f;
+static float s_hpf_x1 = 0.0f;
+static float s_hpf_y1 = 0.0f;
+static float s_hpf_y2 = 0.0f;
+
+/* Phase 0 diagnostics: apu_generate starvation counters */
+static uint64_t s_apu_starve_events  = 0;
+static uint64_t s_apu_starve_samples = 0;
+uint64_t apu_get_starve_events(void)  { return s_apu_starve_events; }
+uint64_t apu_get_starve_samples(void) { return s_apu_starve_samples; }
 
 static void refresh_pulse_period(Pulse *p) {
     p->timer_period = (float)((p->timer + 1) * 2);
@@ -345,7 +360,6 @@ static uint8_t pulse_out(const Pulse *p) {
 }
 
 static uint8_t triangle_out(const Triangle *t) {
-    if (!t->enabled || t->length == 0 || t->linear == 0) return 0;
     return TRI_TABLE[t->seq];
 }
 
@@ -425,6 +439,8 @@ void apu_init(void) {
     s_out_acc = 0.0f; s_mix_acc = 0.0f; s_mix_n = 0; s_shadow_cached = -1;
     s_t0_cached = -1;
     memset(s_t0_acc, 0, sizeof(s_t0_acc));
+    s_hpf_x1 = 0.0f; s_hpf_y1 = 0.0f; s_hpf_y2 = 0.0f;
+    s_apu_starve_events = 0; s_apu_starve_samples = 0;
 
     /* Arm the (default-OFF) verified-enhancement audio shadow. */
     apu_shadow_init();
@@ -602,7 +618,11 @@ static void apu_step_channels(float dc) {
       while (s_p2.timer_acc >= period) { s_p2.timer_acc -= period; s_p2.seq = (s_p2.seq + 1) & 7; } }
     s_tri.timer_acc += dc;
     { float period = s_tri.timer_period;
-      while (s_tri.timer_acc >= period) { s_tri.timer_acc -= period; s_tri.seq = (s_tri.seq + 1) & 31; } }
+      while (s_tri.timer_acc >= period) {
+          s_tri.timer_acc -= period;
+          if (s_tri.length > 0 && s_tri.linear > 0)
+              s_tri.seq = (s_tri.seq + 1) & 31;
+      } }
     s_noise.timer_acc += dc;
     { float period = s_noise.timer_period;
       while (s_noise.timer_acc >= period) { s_noise.timer_acc -= period; clock_noise(); } }
@@ -662,7 +682,17 @@ void apu_clock_cycles(int cpu_cycles) {
             float avg = (s_mix_n > 0) ? s_mix_acc / (float)s_mix_n : 0.0f;
             if (avg >  32767.0f) avg =  32767.0f;
             if (avg < -32767.0f) avg = -32767.0f;
-            int16_t canon = (int16_t)avg;
+
+            /* Authentic NES hardware high-pass filter chain: cascade of 90 Hz and 440 Hz HPFs */
+            float y1 = s_hpf_a1 * (s_hpf_y1 + avg - s_hpf_x1);
+            float y2 = s_hpf_a2 * (s_hpf_y2 + y1 - s_hpf_y1);
+            s_hpf_x1 = avg;
+            s_hpf_y1 = y1;
+            s_hpf_y2 = y2;
+
+            if (y2 >  32767.0f) y2 =  32767.0f;
+            if (y2 < -32767.0f) y2 = -32767.0f;
+            int16_t canon = (int16_t)y2;
             if (s_t0_cached) {
                 /* Same averaging window as the canon mix; write the side rings
                  * at the slot ring_push is about to fill so the streams stay
@@ -707,6 +737,8 @@ void apu_generate(int16_t *buf, int n_samples) {
     int16_t last = 0;
     int16_t lastc[APU_T0_CHANNELS] = {0, 0, 0, 0, 0};
     int cap = (s_t0_cached == 1);
+    bool starved_in_call = false;
+    int starved_count = 0;
     for (int i = 0; i < n_samples; i++) {
         if (s_ring_tail != s_ring_head) {
             last = s_ring[s_ring_tail];
@@ -714,11 +746,24 @@ void apu_generate(int16_t *buf, int n_samples) {
                 for (int k = 0; k < APU_T0_CHANNELS; k++)
                     lastc[k] = s_t0_ring[k][s_ring_tail];
             s_ring_tail = (s_ring_tail + 1) & (APU_RING_SIZE - 1);
+        } else {
+            if (!starved_in_call) {
+                s_apu_starve_events++;
+                starved_in_call = true;
+            }
+            s_apu_starve_samples++;
+            starved_count++;
         }
         buf[i] = last;
         if (cap && i < APU_T0_FRAME_MAX)
             for (int k = 0; k < APU_T0_CHANNELS; k++)
                 s_t0_frame[k][i] = lastc[k];
+    }
+    if (starved_in_call) {
+        recomp_audio_debug_eventf("apu_starve", "starved_samples=%d total_events=%llu total_samples=%llu",
+                                  starved_count,
+                                  (unsigned long long)s_apu_starve_events,
+                                  (unsigned long long)s_apu_starve_samples);
     }
 }
 
@@ -929,5 +974,6 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     s_out_acc = s_mix_acc = 0.0f;
     s_mix_n = 0;
     memset(&s_lv_last, 0, sizeof(s_lv_last));
+    s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
     return 1;
 }

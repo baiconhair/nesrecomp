@@ -874,6 +874,51 @@ static int16_t            s_audio_frame[AUDIO_MAX_SAMPLES_PER_FRAME];
  * assuming a fixed 29780.5-cycle frame. */
 static double s_audio_sample_carry = 0.0;
 
+/* Phase 0 diagnostics: boundary delta outliers and NMI-disabled frame boundaries */
+static uint64_t s_audio_delta_outliers = 0;
+static uint64_t s_nmi_disabled_boundaries = 0;
+
+uint64_t recomp_audio_diag_apu_starve(void)      { return apu_get_starve_events(); }
+uint64_t recomp_audio_diag_delta_outliers(void) { return s_audio_delta_outliers; }
+uint64_t recomp_audio_diag_nmi_off(void)        { return s_nmi_disabled_boundaries; }
+
+void recomp_audio_record_nmi_off_boundary(void) {
+    s_nmi_disabled_boundaries++;
+    recomp_audio_debug_eventf("nmi_off_boundary", "frame=%llu ppuctrl=%02X total=%llu",
+                              (unsigned long long)g_frame_count,
+                              (unsigned int)g_ppuctrl,
+                              (unsigned long long)s_nmi_disabled_boundaries);
+    if (s_nmi_disabled_boundaries <= 20 || (s_nmi_disabled_boundaries % 60 == 0)) {
+        fprintf(stderr, "[Audio/PPU] NMI disabled at boundary: frame=%llu ppuctrl=%02X (total=%llu)\n",
+                (unsigned long long)g_frame_count,
+                (unsigned int)g_ppuctrl,
+                (unsigned long long)s_nmi_disabled_boundaries);
+    }
+}
+
+static void audio_diagnostics_exit_report(void) {
+    if (s_audio_dev || s_bridge_ready) {
+        rab_stats st = {0};
+        if (s_bridge_ready && s_audio_mtx) {
+            SDL_LockMutex(s_audio_mtx);
+            rab_get_stats(&s_bridge, &st);
+            SDL_UnlockMutex(s_audio_mtx);
+        }
+        fprintf(stderr,
+                "[Audio Diagnostics] APU starve: %llu events (%llu samples) | Delta outliers: %llu | NMI-off boundaries: %llu | Bridge: under=%llu over=%llu stretch_e=%llu\n",
+                (unsigned long long)apu_get_starve_events(),
+                (unsigned long long)apu_get_starve_samples(),
+                (unsigned long long)s_audio_delta_outliers,
+                (unsigned long long)s_nmi_disabled_boundaries,
+                (unsigned long long)st.underrun_events,
+                (unsigned long long)st.overflow_drops,
+                (unsigned long long)st.stretch_events);
+        if (recomp_audio_debug_enabled()) {
+            recomp_audio_debug_dump(0.0, NULL);
+        }
+    }
+}
+
 /* SDL audio callback (round-2): runs on the audio thread at the device's steady
  * cadence and pulls mono samples from the bridge. This is the consumer that the
  * old push model lacked; it never stalls on video-frame jitter. */
@@ -1231,6 +1276,11 @@ void nes_vblank_callback(void) {
                     }
                 }
             }
+            if (ev.key.keysym.sym == SDLK_F8 && recomp_audio_debug_enabled()) {
+                recomp_audio_debug_dump(0.0, NULL);
+                fprintf(stderr, "[audio-debug] Trailing audio dump written at frame %llu (F8 pressed)\n",
+                        (unsigned long long)g_frame_count);
+            }
         }
         /* Toggle fullscreen: Alt+Enter. Flips between windowed and the
          * CONFIGURED tri-state mode (2 = exclusive, otherwise borderless-desktop)
@@ -1343,6 +1393,10 @@ smoke_skip_input:
     game_on_frame(g_frame_count);
     save_ram_tick();   /* wall-time-throttled dirty SRAM flush; no-op when inactive */
 
+    /* Phase 0 diagnostics: log/count frames where g_ppuctrl & 0x80 == 0 at boundary */
+    if (runtime_get_vblank_depth() <= 1 && (g_ppuctrl & 0x80) == 0) {
+        recomp_audio_record_nmi_off_boundary();
+    }
 
     /* Frame boundary: always call game_run_nmi so per-frame work (oracle
      * sync in --verify, frame counter advancement, etc.) runs every
@@ -1524,8 +1578,9 @@ smoke_skip_input:
         static uint64_t s_last_boundary_cyc = 0;
         static int      s_have_boundary = 0;
         int push_n = AUDIO_SAMPLES_PER_FRAME;
-        if (s_have_boundary && g_frame_boundary_cyc > s_last_boundary_cyc) {
-            uint64_t delta = g_frame_boundary_cyc - s_last_boundary_cyc;
+        if (s_have_boundary) {
+            uint64_t delta = (g_frame_boundary_cyc > s_last_boundary_cyc)
+                ? (g_frame_boundary_cyc - s_last_boundary_cyc) : 0;
             /* clamp to one-frame outliers (startup gaps, debugger stalls) */
             if (delta >= 20000 && delta <= 45000) {
                 double want = s_audio_sample_carry
@@ -1537,6 +1592,20 @@ smoke_skip_input:
                 /* Clamping an outlier must not create an unbounded sample
                  * debt. Carry only the fractional part into the next frame. */
                 s_audio_sample_carry = want - (double)(int)want;
+            } else {
+                s_audio_delta_outliers++;
+                recomp_audio_debug_eventf("delta_outlier", "frame=%llu delta=%llu push_n=%d total=%llu",
+                                          (unsigned long long)g_frame_count,
+                                          (unsigned long long)delta,
+                                          push_n,
+                                          (unsigned long long)s_audio_delta_outliers);
+                if (s_audio_delta_outliers <= 20 || (s_audio_delta_outliers % 60 == 0)) {
+                    fprintf(stderr, "[Audio] Boundary delta outlier: frame=%llu delta=%llu push_n=%d (total=%llu)\n",
+                            (unsigned long long)g_frame_count,
+                            (unsigned long long)delta,
+                            push_n,
+                            (unsigned long long)s_audio_delta_outliers);
+                }
             }
         }
         s_last_boundary_cyc = g_frame_boundary_cyc;
@@ -1590,11 +1659,12 @@ smoke_skip_input:
             rab_stats st; rab_get_stats(&s_bridge, &st);
             SDL_UnlockMutex(s_audio_mtx);
             recomp_audio_debug_eventf("bfill",
-                                      "fill_ms=%.1f under=%llu over=%llu stretch_f=%llu stretch_e=%llu",
+                                      "fill_ms=%.1f under=%llu over=%llu stretch_f=%llu stretch_e=%llu apu_starve=%llu",
                                       fill, (unsigned long long)st.underrun_events,
                                       (unsigned long long)st.overflow_drops,
                                       (unsigned long long)st.stretch_frames,
-                                      (unsigned long long)st.stretch_events);
+                                      (unsigned long long)st.stretch_events,
+                                      (unsigned long long)apu_get_starve_events());
         } else {
             /* legacy fallback (bridge failed to init): raw queue push, capped
              * so a stalled consumer cannot accumulate an unbounded backlog. */
@@ -2323,6 +2393,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
                    got.freq, got.channels, s_bridge_ready ? "on" : "FAILED", rc.target_ms);
             if (recomp_audio_debug_init())
                 printf("[audio-debug] capture ON (synth=%d)\n", recomp_audio_synth_mode());
+            atexit(audio_diagnostics_exit_report);
         }
     }
 

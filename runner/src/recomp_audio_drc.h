@@ -253,7 +253,7 @@ void rab_push(rab_bridge *b, const int16_t *in, int frames) {
     int ch = b->cfg.channels;
     for (int f = 0; f < frames; ++f) {
         double fill = (double)b->in_count - b->out_pos;
-        if (fill >= (double)(b->cap - 1)) {
+        if (fill >= (double)(b->cap - b->half - 1)) {
             /* Overflow emergency: producer outran consumer past the ring. Drop the
              * oldest source frame by nudging the read cursor forward. Rare under
              * DRC; the resampler's continuous history limits the audible seam. */
@@ -269,23 +269,22 @@ void rab_push(rab_bridge *b, const int16_t *in, int frames) {
     b->stats.pushed_frames += (uint64_t)frames;
 }
 
-static void rab__update_controller(rab_bridge *b) {
+static void rab__update_controller(rab_bridge *b, int frames) {
     rab_config *c = &b->cfg;
     double fill_ms = rab_fill_ms(b);
     b->stats.last_fill_ms = fill_ms;
 
     if (!b->primed && fill_ms >= b->prime_ms) b->primed = 1;
 
-    /* one control update per pull; low-pass the normalized error. Use the pull
-     * block duration as dt (approx via host_rate is unnecessary here -- we fold
-     * the time constant into a per-update smoothing alpha sized for ~10-20ms). */
+    /* one control update per pull; low-pass the normalized error. Use dynamic
+     * block duration dt_ms from the pull frame count and host rate. */
     double err = (fill_ms - c->target_ms) / c->target_ms;
     if (fill_ms > c->target_ms - c->deadband_ms &&
         fill_ms < c->target_ms + c->deadband_ms) {
         err = 0.0; /* deadband */
     }
-    /* smoothing alpha: assume ~one update per host audio block (~10ms typical). */
-    double dt_ms = 12.0;
+    double dt_ms = (double)frames * 1000.0 / b->cfg.host_rate;
+    if (dt_ms <= 0.0) dt_ms = 12.0;
     double alpha = dt_ms / (c->err_lp_ms + dt_ms);
     b->err_lp += alpha * (err - b->err_lp);
 
@@ -311,7 +310,7 @@ static void rab__sample_at(const rab_bridge *b, double pos, float *s) {
     int ch = b->cfg.channels;
     int64_t i  = (int64_t)floor(pos);
     double  fr = pos - (double)i;
-    int phase = (int)(fr * b->cfg.phases);
+    int phase = (int)(fr * b->cfg.phases + 0.5);
     if (phase >= b->cfg.phases) phase = b->cfg.phases - 1;
     if (phase < 0) phase = 0;
     const float *cz = b->coeffs + (size_t)phase * b->cfg.taps;
@@ -355,12 +354,13 @@ static double rab__find_loop_len(const rab_bridge *b, int64_t end_i) {
 
 void rab_pull(rab_bridge *b, int16_t *out, int frames) {
     int ch = b->cfg.channels;
-    rab__update_controller(b);
+    rab__update_controller(b, frames);
 
     double gstep = 1.0 / (b->cfg.host_rate * 0.003); /* ~3ms fade in/out */
     double step  = b->cur_step;
     double xf    = b->cfg.stretch_xfade_ms * b->cfg.source_rate / 1000.0;
     if (xf < 1.0) xf = 1.0;
+    int starved_block = 0;
 
     for (int f = 0; f < frames; ++f) {
         int64_t i   = (int64_t)floor(b->out_pos);
@@ -375,8 +375,9 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
             /* live forward play; caught up to real audio, so leave conceal mode */
             b->concealing = 0;
             double fr = b->out_pos - (double)i;
-            int phase = (int)(fr * b->cfg.phases);
+            int phase = (int)(fr * b->cfg.phases + 0.5);
             if (phase >= b->cfg.phases) phase = b->cfg.phases - 1;
+            if (phase < 0) phase = 0;
             const float *cz = b->coeffs + (size_t)phase * b->cfg.taps;
             for (int k = 0; k < b->cfg.taps; ++k) {
                 int64_t m = i - b->half + 1 + k;
@@ -421,7 +422,7 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
             s[0] = b->last_out[0];
             if (ch == 2) s[1] = b->last_out[1];
             if (b->primed && newest_needed >= (int64_t)b->in_count)
-                b->stats.underrun_events++;
+                starved_block = 1;
         }
 
         if (delivering) {
@@ -436,6 +437,10 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
         } else if (b->gain > target_gain) {
             b->gain -= gstep; if (b->gain < target_gain) b->gain = target_gain;
         }
+        if (!delivering && b->gain <= 0.0) {
+            b->last_out[0] = 0.0f;
+            if (ch == 2) b->last_out[1] = 0.0f;
+        }
 
         for (int c = 0; c < ch; ++c) {
             double v = (double)s[c] * b->gain * 32768.0;
@@ -444,6 +449,8 @@ void rab_pull(rab_bridge *b, int16_t *out, int frames) {
             out[f * ch + c] = (int16_t)lrint(v);
         }
     }
+    if (starved_block)
+        b->stats.underrun_events++;
     b->stats.pulled_frames += (uint64_t)frames;
 }
 

@@ -26,6 +26,10 @@
 
 static void fallback_telemetry_init(void);
 
+#if !defined(_MSC_VER)
+__attribute__((weak)) void recomp_audio_record_nmi_off_boundary(void) {}
+#endif
+
 /* Retained for projects adopting PR 21. The renderer consumes native NES
  * PPUMASK bits, so enabling this compatibility flag must not remap them. */
 uint8_t g_ppumask_translate = 0;
@@ -1283,6 +1287,7 @@ void maybe_trigger_vblank(int cycles) {
             nes_vblank_callback();
             s_oc_free = s_oc_extra;
         } else {
+            recomp_audio_record_nmi_off_boundary();
             nes_cosim_emit_boundary();
         }
         if (g_zapper_enabled) {
@@ -1363,6 +1368,7 @@ void maybe_fire_pending_vblank(void) {
     } else if (s_vblank_depth > 1) {
         g_ram[0x1A] = 1;
     } else {
+        recomp_audio_record_nmi_off_boundary();
         nes_cosim_emit_boundary();   /* NMI-off (non-nested) deferred frame */
     }
 

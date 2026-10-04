@@ -346,6 +346,7 @@ uint8_t *runner_get_prg_bank_rw(int bank_num);
  * This is the NES architectural fix: RESET never returns, so NMI must be
  * injected inline whenever the game reads $2002 during a VBlank period. */
 void nes_vblank_callback(void);
+void recomp_audio_record_nmi_off_boundary(void);
 
 /* Check elapsed time and fire VBlank if >=16ms has passed.
  * Called from generated JMP instructions to ensure games with tight idle

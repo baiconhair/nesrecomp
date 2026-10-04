@@ -14,6 +14,11 @@ int recomp_audio_debug_enabled(void) {
     return 0;
 }
 
+void recomp_audio_debug_eventf(const char *type, const char *fmt, ...) {
+    (void)type;
+    (void)fmt;
+}
+
 void apu_shadow_init(void) {
 }
 
@@ -177,7 +182,7 @@ int main(void) {
             return 1;
     }
 
-    const uint32_t expected = 0xd1b9fb00u;
+    const uint32_t expected = 0x5fd0ab52u;
     if (h != expected) {
         fprintf(stderr, "APU regression hash mismatch: got %08x expected %08x\n",
                 h, expected);

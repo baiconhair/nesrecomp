@@ -54,3 +54,5 @@ int     apu_set_state_blob(const uint8_t *buf, int len);
 int  apu_output_ring_head(void);
 void apu_output_ring_rewind(int head);
 uint64_t apu_get_samples_pushed(void);
+uint64_t apu_get_starve_events(void);
+uint64_t apu_get_starve_samples(void);
