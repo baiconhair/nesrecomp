@@ -229,7 +229,6 @@ static void mmc3_apply_chr(void) {
     e->caller = g_last_recomp_func;
     s_chr_trace_idx = (s_chr_trace_idx + 1) % CHR_TRACE_SIZE;
     if (s_chr_trace_count < CHR_TRACE_SIZE) s_chr_trace_count++;
-
     if (s_mapper_trace) {
         fprintf(s_mapper_trace,
                 "MMC3_CHR,sel=%02X,R0=%d,R1=%d,R2=%d,R3=%d,R4=%d,R5=%d,F=%llu,caller=%s\n",

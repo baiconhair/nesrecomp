@@ -1237,6 +1237,10 @@ int ppu_renderer_custom_render_active(void) {
     return s_custom_render_fn != NULL && g_render_width > 256;
 }
 
+const uint8_t *ppu_renderer_get_pre_irq_chr(void) {
+    return s_chr_pre_irq;
+}
+
 void ppu_render_frame(uint32_t *framebuf) {
     if (!ppu_renderer_custom_render_active()) {
         render_frame_native(framebuf);

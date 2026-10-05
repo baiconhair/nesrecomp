@@ -284,6 +284,7 @@ typedef int (*NesCustomRenderFn)(uint32_t *out, int out_w, int out_h,
                                  void *user);
 int  ppu_renderer_set_custom_render(NesCustomRenderFn fn, void *user); /* 1 ok, 0 refused */
 int  ppu_renderer_custom_render_active(void);
+const uint8_t *ppu_renderer_get_pre_irq_chr(void);
 
 /* Per-slot sprite placement for ppu_renderer_draw_sprites_wide(). Receives
  * the slot, its unwrapped screen X (the widescreen sidecar when enabled,

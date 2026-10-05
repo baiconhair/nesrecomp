@@ -2190,7 +2190,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 
     /* Parse optional flags */
     for (int i = 2; i < argc; i++) {
-        if      (strcmp(argv[i], "--script")    == 0 && i+1 < argc) s_script_path    = argv[++i];
+        if      ((strcmp(argv[i], "--script") == 0 || strcmp(argv[i], "--input") == 0) && i+1 < argc) s_script_path = argv[++i];
         else if (strcmp(argv[i], "--record")    == 0 && i+1 < argc) s_record_path    = argv[++i];
         else if (strcmp(argv[i], "--loadstate") == 0 && i+1 < argc) s_loadstate_path = argv[++i];
         else if (strcmp(argv[i], "--debug")     == 0) s_debug = 1;
