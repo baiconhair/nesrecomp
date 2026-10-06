@@ -258,6 +258,10 @@ void ppu_renderer_set_sprite_suppress(PpuSpriteSuppressFn fn, void *user);
  * evaluation remains untouched; this only gates final sprite presentation. */
 int ppu_renderer_sprite_suppressed(int oam_slot, int x, int y);
 
+/* Optional per-slot sprite alpha hook for visibility interpolation / fading. */
+typedef float (*PpuSpriteAlphaFn)(int oam_slot, int x, int y, void *user);
+void ppu_renderer_set_sprite_alpha_hook(PpuSpriteAlphaFn fn, void *user);
+
 /* ---- Game-owned custom renderer (opt-in) -------------------------------
  *
  * A game may take over compositing of the wide framebuffer. When a hook is

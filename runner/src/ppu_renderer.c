@@ -77,6 +77,14 @@ int ppu_renderer_sprite_suppressed(int oam_slot, int x, int y) {
            s_sprite_suppress_fn(oam_slot, x, y, s_sprite_suppress_user);
 }
 
+static PpuSpriteAlphaFn s_sprite_alpha_hook = NULL;
+static void            *s_sprite_alpha_user = NULL;
+
+void ppu_renderer_set_sprite_alpha_hook(PpuSpriteAlphaFn fn, void *user) {
+    s_sprite_alpha_hook = fn;
+    s_sprite_alpha_user = user;
+}
+
 /* Render-IRQ diagnostic: track last IRQ fire during rendering */
 int      g_render_irq_fired    = 0;   /* 1 if IRQ fired during last render */
 int      g_render_irq_scanline = -1;  /* scanline where IRQ fired */
@@ -1085,6 +1093,19 @@ render_sprites:
         if (ppu_renderer_sprite_suppressed(s, spr_x, spr_y + 1))
             continue; /* mod-owned replacement is drawing this slot instead */
 
+        float spr_alpha = 1.0f;
+        int spr_eligible = 0;
+        if (s_sprite_alpha_hook) {
+            spr_alpha = s_sprite_alpha_hook(s, spr_x, spr_y + 1, s_sprite_alpha_user);
+            if (spr_alpha >= 0.0f) {
+                spr_eligible = 1;
+                if (spr_alpha <= 0.001f) continue;
+                if (spr_alpha > 1.0f) spr_alpha = 1.0f;
+            } else {
+                spr_alpha = 1.0f; /* exempt from fading */
+            }
+        }
+
         int flip_h   = (spr_attr >> 6) & 1;
         int flip_v   = (spr_attr >> 7) & 1;
         int priority = (spr_attr >> 5) & 1; /* 0=in front, 1=behind BG */
@@ -1182,9 +1203,46 @@ render_sprites:
                     }
                     continue;
                 }
+                float pix_alpha = spr_alpha;
+                if (spr_eligible && g_render_width > 256) {
+                    /* Spatial 4:3 border fade (dissolves sprites smoothly at left/right edges) */
+                    const float border_fade_w = 24.0f;
+                    int left_edge = (!(row_mask & 0x04)) ? 8 : 0;
+                    if (px < (int)(left_edge + border_fade_w)) {
+                        float t = (float)(px - left_edge) / border_fade_w;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        pix_alpha *= t * t * (3.0f - 2.0f * t);
+                    } else if (px > (int)(255 - border_fade_w)) {
+                        float t = (float)(255 - px) / border_fade_w;
+                        if (t < 0.0f) t = 0.0f;
+                        if (t > 1.0f) t = 1.0f;
+                        pix_alpha *= t * t * (3.0f - 2.0f * t);
+                    }
+                }
+                if (pix_alpha <= 0.001f) continue;
+
                 uint8_t nes_color = g_ppu_pal[(spr_pal * 4 + color_idx) & 0x1F] & 0x3F;
                 uint32_t spc = g_nes_palette[nes_color];
-                framebuf[py * g_render_width + fb_x] = spc;
+                if (pix_alpha < 0.999f && s_bg_color_snapshot) {
+                    size_t off = (size_t)py * g_render_width + fb_x;
+                    uint32_t bgc = s_bg_color_snapshot[off];
+                    uint32_t r_sp = (spc >> 16) & 0xFF;
+                    uint32_t g_sp = (spc >> 8) & 0xFF;
+                    uint32_t b_sp = spc & 0xFF;
+                    uint32_t r_bg = (bgc >> 16) & 0xFF;
+                    uint32_t g_bg = (bgc >> 8) & 0xFF;
+                    uint32_t b_bg = bgc & 0xFF;
+                    uint32_t r = (uint32_t)(pix_alpha * r_sp + (1.0f - pix_alpha) * r_bg + 0.5f);
+                    uint32_t g = (uint32_t)(pix_alpha * g_sp + (1.0f - pix_alpha) * g_bg + 0.5f);
+                    uint32_t b = (uint32_t)(pix_alpha * b_sp + (1.0f - pix_alpha) * b_bg + 0.5f);
+                    if (r > 255) r = 255;
+                    if (g > 255) g = 255;
+                    if (b > 255) b = 255;
+                    framebuf[off] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                } else {
+                    framebuf[(size_t)py * g_render_width + fb_x] = spc;
+                }
                 if (g_hp && fb_x >= 0 && fb_x < g_render_width) {
                     HdPixel *hp = &g_hp[py * g_render_width + fb_x];
                     hp->sp_has   = 1;
