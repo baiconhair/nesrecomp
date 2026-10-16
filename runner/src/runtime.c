@@ -1011,6 +1011,7 @@ static uint16_t     s_loop_last_pc = 0;
 void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
     if (s_unclocked_depth) return;
     set_guest_execution_point(cpu_pc, 1);
+    game_on_cpu_boundary(cpu_pc);
     if (s_skip_next_boundary_tick && cpu_pc == s_guest_resume_pc) {
         s_skip_next_boundary_tick = 0;
         return;
@@ -1564,8 +1565,10 @@ uint8_t apu_dmc_read(uint16_t addr) {
  * context may be active.  Re-derive the unwrapped 16-bit screen X from the
  * context; without a valid context (or with an implausible layout offset)
  * record the plain byte = vanilla placement.  See nes_runtime.h. */
+extern int16_t g_ws_shadow_0300_x16[64];
+
 static void ws_sidecar_track(uint16_t a, uint8_t val) {
-    int slot = (a - 0x200) >> 2;
+    int slot = (a & 0x00FC) >> 2;
     int16_t wide = val;
     if (g_ws_obj_ctx_valid) {
         /* Layout offsets relative to the object's rel X.  SMB-class layouts
@@ -1578,7 +1581,11 @@ static void ws_sidecar_track(uint16_t a, uint8_t val) {
             if (w >= -256 && w < 512) wide = (int16_t)w;
         }
     }
-    g_ws_shadow_x16[slot] = wide;
+    if ((a & 0x0700) == 0x0200) {
+        g_ws_shadow_x16[slot] = wide;
+    } else if ((a & 0x0700) == 0x0300) {
+        g_ws_shadow_0300_x16[slot] = wide;
+    }
 }
 
 /* ---- RAM/SRAM write-attribution tap (always-on, env-gated) ------------------
@@ -1698,7 +1705,7 @@ void nes_write(uint16_t addr, uint8_t val) {
 
     if (addr <= 0x1FFF) {
         uint16_t a = addr & 0x07FF;
-        if (g_ws_oam_sidecar && (a & 0x0700) == 0x0200 && (a & 3) == 3)
+        if (g_ws_oam_sidecar && ((a & 0x0700) == 0x0200 || (a & 0x0700) == 0x0300) && (a & 3) == 3)
             ws_sidecar_track(a, val);
         if (s_ww_state != 0) wram_write_watch(a, g_ram[a], val);
         g_ram[a] = val; return;
@@ -1750,6 +1757,9 @@ void nes_write(uint16_t addr, uint8_t val) {
              * any other source falls back to the plain X bytes. */
             if (val < 0x20 && (src & 0x0700) == 0x0200) {
                 memcpy(g_oam_x16, g_ws_shadow_x16, sizeof(g_oam_x16));
+            } else if (val < 0x20 && (src & 0x0700) == 0x0300) {
+                extern int16_t g_ws_shadow_0300_x16[64];
+                memcpy(g_oam_x16, g_ws_shadow_0300_x16, sizeof(g_oam_x16));
             } else {
                 for (int i = 0; i < 64; i++)
                     g_oam_x16[i] = g_ppu_oam[i * 4 + 3];

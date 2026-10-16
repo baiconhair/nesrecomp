@@ -60,6 +60,8 @@ NesConfig g_nes_config = {
     /*hdpack_enabled*/ 1, /*hdpack_dir*/ "",  /* on by default; loads <exe>/hdpack if present */
     {{0}}, {-1, -1, -1, -1},
     /*no_slowdown*/ 0, /*overclock_pct*/ 100,
+    /*smooth_sprites*/ 1, /*wide_actors*/ 0, /*reflections*/ 1,
+    /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0,
 };
 
 void config_set_defaults(NesConfig *c) {
@@ -73,6 +75,8 @@ void config_set_defaults(NesConfig *c) {
         1, "",
         {{0}}, {-1, -1, -1, -1},
         0, 100,
+        1, 0, 1,
+        0, 0,
     };
     if (c) *c = d;
 }
@@ -96,6 +100,14 @@ static char *trim(char *s) {
 }
 
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+static int parse_frames_val(const char *valstr, int default_frames) {
+    if (!strcasecmp(valstr, "true") || !strcasecmp(valstr, "yes") || !strcasecmp(valstr, "on"))
+        return default_frames;
+    if (!strcasecmp(valstr, "false") || !strcasecmp(valstr, "no") || !strcasecmp(valstr, "off"))
+        return 0;
+    return clampi(atoi(valstr), 0, 15);
+}
 
 void config_load(const char *path) {
     config_set_defaults(&g_nes_config);
@@ -144,6 +156,13 @@ void config_load(const char *path) {
             snprintf(g_nes_config.hdpack_dir, sizeof(g_nes_config.hdpack_dir), "%s", valstr);
         else if (!strcmp(key, "NoSlowdown"))       g_nes_config.no_slowdown   = val ? 1 : 0;
         else if (!strcmp(key, "OverclockPercent")) g_nes_config.overclock_pct = clampi(val, 0, 400);
+        else if (!strcmp(key, "SmoothSprites"))    g_nes_config.smooth_sprites = val ? 1 : 0;
+        else if (!strcmp(key, "WideActors"))       g_nes_config.wide_actors    = val ? 1 : 0;
+        else if (!strcmp(key, "Reflections"))      g_nes_config.reflections    = val ? 1 : 0;
+        else if (!strcasecmp(key, "JumpBuffer") || !strcasecmp(key, "jump_buffer"))
+            g_nes_config.jump_buffer_frames = parse_frames_val(valstr, 6);
+        else if (!strcasecmp(key, "CoyoteTime") || !strcasecmp(key, "coyote_time"))
+            g_nes_config.coyote_time_frames = parse_frames_val(valstr, 6);
     }
     fclose(f);
     /* Player 2 no longer has a second keyboard layout. Treat legacy keyboard
@@ -185,5 +204,10 @@ void config_save(const char *path) {
     fprintf(f, "[Enhancements]\n");
     fprintf(f, "NoSlowdown = %d\n",       c->no_slowdown);
     fprintf(f, "OverclockPercent = %d\n", c->overclock_pct);
+    fprintf(f, "SmoothSprites = %d\n",    c->smooth_sprites);
+    fprintf(f, "WideActors = %d\n",       c->wide_actors);
+    fprintf(f, "Reflections = %d\n",      c->reflections);
+    fprintf(f, "JumpBuffer = %d\n",       c->jump_buffer_frames);
+    fprintf(f, "CoyoteTime = %d\n",       c->coyote_time_frames);
     fclose(f);
 }

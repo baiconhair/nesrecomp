@@ -88,3 +88,6 @@ void game_fill_frame_record(void *record);
  * Returns 1 if handled, 0 if not recognized.
  * Use debug_server_send_fmt() to send responses. */
 int game_handle_debug_cmd(const char *cmd, int id, const char *json);
+
+/* Called at each CPU instruction boundary */
+void game_on_cpu_boundary(uint16_t cpu_pc);
