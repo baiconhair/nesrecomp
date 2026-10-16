@@ -1008,6 +1008,10 @@ static void set_guest_execution_point(uint16_t cpu_pc, int tick_charged) {
 static unsigned     s_loop_iters   = 0;
 static uint16_t     s_loop_last_pc = 0;
 
+__attribute__((weak)) void game_on_cpu_boundary(uint16_t cpu_pc) {
+    (void)cpu_pc;
+}
+
 void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
     if (s_unclocked_depth) return;
     set_guest_execution_point(cpu_pc, 1);
