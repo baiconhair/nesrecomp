@@ -33,6 +33,7 @@ static uint32_t           *s_bg_color_snapshot    = NULL;
 static size_t              s_bg_opaque_capacity   = 0;
 static size_t              s_bg_color_capacity    = 0;
 static int                 s_bg_opaque_width      = 0;
+extern void runtime_record_frame_start_scroll(void);
 
 static int prepare_bg_opaque_snapshot(int width) {
     size_t needed;
@@ -1344,6 +1345,41 @@ void ppu_render_frame(uint32_t *framebuf) {
     if (s_custom_render_fn(framebuf, g_render_width, 240, g_widescreen_left,
                            framebuf + g_widescreen_left, s_custom_render_user))
         return;
+}
+
+void ppu_simulate_frame_minimal(void) {
+    g_render_irq_fired = 0;
+    g_render_irq_scanline = -1;
+    g_render_irq_chr_changed = 0;
+    s_chr_pre_irq_valid = 0;
+
+    /* When rendering is fully disabled (BG + sprites off), no scanlines are clocked */
+    if (!(g_ppumask & 0x18)) {
+        return;
+    }
+
+    uint8_t render_start_ctrl = g_ppuctrl;
+    uint8_t render_start_sx = g_ppuscroll_x;
+    uint8_t render_start_sy = g_ppuscroll_y;
+    uint16_t render_start_t = runtime_get_ppu_t() & 0x3FFF;
+    uint64_t render_start_frame = 0;
+    int have_render_start = runtime_get_visible_frame_start(&render_start_ctrl,
+                                                            &render_start_sx,
+                                                            &render_start_sy,
+                                                            &render_start_t,
+                                                            &render_start_frame);
+    if (!have_render_start) {
+        runtime_set_ppuaddr(runtime_get_ppu_t() & 0x3FFF);
+        if (runtime_scroll_from_t_valid()) {
+            runtime_sync_scroll_from_t();
+        }
+    }
+    runtime_record_frame_start_scroll();
+
+    service_mmc3_scanline_irq(-1);
+    for (int sy = 0; sy < 240; sy++) {
+        service_mmc3_scanline_irq(sy);
+    }
 }
 
 void ppu_renderer_draw_sprites_wide(uint32_t *out, int out_w, int native_x0,

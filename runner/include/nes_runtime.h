@@ -267,6 +267,10 @@ uint8_t ppu_read_reg(uint16_t reg);
 /* framebuf: 256*240 ARGB8888 pixels */
 void ppu_render_frame(uint32_t *framebuf);
 
+/* Minimal PPU simulation for headless/skip frames (clocks MMC3 scanline IRQs only) */
+void ppu_simulate_frame_minimal(void);
+extern int g_force_full_render;
+
 /* Render OAM debug view: 8x8 grid of 64 sprite slots at 4x scale.
  * buf must be 256*256 ARGB8888 pixels. */
 void ppu_render_oam_debug(uint32_t *buf);

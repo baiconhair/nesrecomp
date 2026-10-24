@@ -245,6 +245,7 @@ static int     s_rb_resim_audio_mark = -1;
 static Uint64  s_rb_tick_t0 = 0;        /* admit time of the running tick */
 static uint8_t s_rb_local_test_pad(void);
 static void update_apu_output_state(void);
+int g_force_full_render = 0;
 
 #ifdef NESRECOMP_NET
 static void rb_on_publish(const uint8_t *rows, int slots, int replay) {
@@ -1722,42 +1723,93 @@ smoke_skip_input:
      * by ppu_dot_frame_boundary at the next frame boundary — including
      * widescreen — so the per-frame compositor is skipped. Only NESRECOMP_DOT_PPU=0
      * uses ppu_render_frame now. */
-    if (!g_dot_ppu_on && (!g_pre_nmi_render_on ||
-                          (pre_nmi_rendered && !pre_nmi_render_irq))) {
-        extern int g_disable_render_irq;
-        int old_disable_render_irq = g_disable_render_irq;
-        if (pre_nmi_rendered && !pre_nmi_render_irq)
-            g_disable_render_irq = 1;
-        benchmark_phase_start = benchmark_measure_callback
-            ? SDL_GetPerformanceCounter() : 0;
-        ppu_render_frame(s_framebuf);
-        { extern uint32_t g_ppu_render_calls, g_ppu_render_skipped;
-          extern uint8_t g_ppu_render_last_mask, g_ppu_render_last_pal0;
-          if (getenv("NESRECOMP_TRACE_RENDER")) {
-              extern uint8_t g_ppu_pal[0x20];
-              fprintf(stderr, "[RENDER] f=%llu mask=$%02X pal0=$%02X calls=%u skipped=%u pal:",
-                      (unsigned long long)g_frame_count,
-                      g_ppu_render_last_mask, g_ppu_render_last_pal0,
-                      g_ppu_render_calls, g_ppu_render_skipped);
-              for (int _i = 0; _i < 8; _i++) fprintf(stderr, " %02X", g_ppu_pal[_i]);
-              fprintf(stderr, "\n");
-          } }
-        if (benchmark_measure_callback)
-            s_benchmark_ppu_ticks +=
-                SDL_GetPerformanceCounter() - benchmark_phase_start;
-        g_disable_render_irq = old_disable_render_irq;
+    /* Determine if full framebuffer pixel rendering is needed for this frame.
+     * When headless without hashes/dumps/screenshots, or during rollback replay,
+     * use minimal PPU simulation (clocks MMC3 scanlines without drawing pixels). */
+    static int s_env_force_render = -1;
+    if (s_env_force_render < 0) {
+        const char *e = getenv("NESRECOMP_FORCE_RENDER");
+        s_env_force_render = (e && atoi(e)) ? 1 : 0;
+    }
+    int needs_render = 1;
+    if (g_force_full_render || s_env_force_render) {
+        needs_render = 1;
+    } else if (s_rb_tick_replay) {
+        needs_render = 0;
+    } else if (s_benchmark_frames > 0) {
+        needs_render = 0;
+    } else if (s_smoke_frames > 0) {
+        needs_render = 0;
+        if ((g_frame_count % s_smoke_interval == 0) || ((int)g_frame_count + 1 >= s_smoke_frames)) {
+            needs_render = 1;
+        }
+        static int s_fd_chk = -1;
+        static const char *s_fd_chk_pfx = NULL;
+        static unsigned long long s_fd_chk_lo = 0, s_fd_chk_hi = ~0ULL;
+        if (s_fd_chk < 0) {
+            s_fd_chk_pfx = getenv("NESRECOMP_FRAME_DUMP");
+            s_fd_chk = (s_fd_chk_pfx && s_fd_chk_pfx[0]) ? 1 : 0;
+            const char *lo = getenv("NESRECOMP_FRAME_DUMP_LO");
+            const char *hi = getenv("NESRECOMP_FRAME_DUMP_HI");
+            if (lo && lo[0]) s_fd_chk_lo = strtoull(lo, NULL, 10);
+            if (hi && hi[0]) s_fd_chk_hi = strtoull(hi, NULL, 10);
+        }
+        if (s_fd_chk == 1 && g_frame_count >= s_fd_chk_lo && g_frame_count <= s_fd_chk_hi) {
+            needs_render = 1;
+        }
+        char shot_tmp[256];
+        if (script_wants_screenshot(shot_tmp, sizeof(shot_tmp))) {
+            needs_render = 1;
+        }
     }
 
-    /* Update Zapper light sensor framebuffer for next frame's $4017 reads */
-    runtime_set_zapper_framebuf(s_framebuf);
+    if (needs_render) {
+        if (!g_dot_ppu_on && (!g_pre_nmi_render_on ||
+                              (pre_nmi_rendered && !pre_nmi_render_irq))) {
+            extern int g_disable_render_irq;
+            int old_disable_render_irq = g_disable_render_irq;
+            if (pre_nmi_rendered && !pre_nmi_render_irq)
+                g_disable_render_irq = 1;
+            benchmark_phase_start = benchmark_measure_callback
+                ? SDL_GetPerformanceCounter() : 0;
+            ppu_render_frame(s_framebuf);
+            { extern uint32_t g_ppu_render_calls, g_ppu_render_skipped;
+              extern uint8_t g_ppu_render_last_mask, g_ppu_render_last_pal0;
+              if (getenv("NESRECOMP_TRACE_RENDER")) {
+                  extern uint8_t g_ppu_pal[0x20];
+                  fprintf(stderr, "[RENDER] f=%llu mask=$%02X pal0=$%02X calls=%u skipped=%u pal:",
+                          (unsigned long long)g_frame_count,
+                          g_ppu_render_last_mask, g_ppu_render_last_pal0,
+                          g_ppu_render_calls, g_ppu_render_skipped);
+                  for (int _i = 0; _i < 8; _i++) fprintf(stderr, " %02X", g_ppu_pal[_i]);
+                  fprintf(stderr, "\n");
+              } }
+            if (benchmark_measure_callback)
+                s_benchmark_ppu_ticks +=
+                    SDL_GetPerformanceCounter() - benchmark_phase_start;
+            g_disable_render_irq = old_disable_render_irq;
+        }
 
-    /* Game-specific post-render (e.g. widescreen margin sprites) */
-    benchmark_phase_start = benchmark_measure_callback
-        ? SDL_GetPerformanceCounter() : 0;
-    game_post_render(s_framebuf);
-    if (benchmark_measure_callback)
-        s_benchmark_post_render_ticks +=
-            SDL_GetPerformanceCounter() - benchmark_phase_start;
+        /* Update Zapper light sensor framebuffer for next frame's $4017 reads */
+        runtime_set_zapper_framebuf(s_framebuf);
+
+        /* Game-specific post-render (e.g. widescreen margin sprites) */
+        benchmark_phase_start = benchmark_measure_callback
+            ? SDL_GetPerformanceCounter() : 0;
+        game_post_render(s_framebuf);
+        if (benchmark_measure_callback)
+            s_benchmark_post_render_ticks +=
+                SDL_GetPerformanceCounter() - benchmark_phase_start;
+    } else {
+        if (!g_dot_ppu_on) {
+            benchmark_phase_start = benchmark_measure_callback
+                ? SDL_GetPerformanceCounter() : 0;
+            ppu_simulate_frame_minimal();
+            if (benchmark_measure_callback)
+                s_benchmark_ppu_ticks +=
+                    SDL_GetPerformanceCounter() - benchmark_phase_start;
+        }
+    }
 
     /* Per-frame PNG dump (env-gated debug tap): NESRECOMP_FRAME_DUMP=<prefix>
      * dumps every frame in [NESRECOMP_FRAME_DUMP_LO, _HI] as <prefix><NNNN>.png
