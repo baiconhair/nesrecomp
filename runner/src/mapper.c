@@ -363,6 +363,7 @@ void mapper_init(const uint8_t *prg_data, int prg_banks,
     s_mmc3_irq_counter = 0;
     s_mmc3_irq_reload  = 0;
     s_mmc3_irq_enabled = 0;
+    s_mmc3_chr_epoch   = 0;
     s_mmc3_prg_banks_8k = prg_banks * 2; /* iNES gives 16KB banks; MMC3 uses 8KB */
     if (mapper_type == 4) {
         mmc3_apply_prg(); /* Set up initial PRG windows */

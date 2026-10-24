@@ -952,7 +952,7 @@ void runtime_call_irq_handler(void) {
     uint8_t a_pre = g_cpu.A, x_pre = g_cpu.X, y_pre = g_cpu.Y;
     uint8_t n_pre = g_cpu.N, v_pre = g_cpu.V, d_pre = g_cpu.D;
     uint8_t i_pre = g_cpu.I, z_pre = g_cpu.Z, c_pre = g_cpu.C;
-    int capture_mapper_split = (mapper_get_type() == 40 && mapper_irq_asserted());
+    int capture_mapper_split = (get_cached_mapper_type() == 40 && mapper_irq_asserted());
     int split_scanline = scanline_from_cycles(s_ops_count);
     uint8_t split_ctrl_before = g_ppuctrl;
     uint8_t split_mask_before = g_ppumask;
@@ -973,7 +973,7 @@ void runtime_call_irq_handler(void) {
     for (int i = 0; i < 8 && g_cpu.S < s_pre; ++i) {
         uint16_t target = irq_last_consumed_rts_target();
         if (target < 0x8000 &&
-            !(mapper_get_type() == 40 && target >= 0x6000))
+            !(get_cached_mapper_type() == 40 && target >= 0x6000))
             break;
         if (!call_by_address(target))
             break;
@@ -1538,11 +1538,11 @@ static uint8_t nes_read_inner(uint16_t addr) {
         return s_open_bus;   /* write-only APU regs ($4000-$4013,$4015w) read open bus */
     }
     if (addr >= 0x6000 && addr <= 0x7FFF) {
-        if (mapper_get_type() == 40) return mapper_peek_prg(addr);
+        if (get_cached_mapper_type() == 40) return mapper_peek_prg(addr);
         return g_sram[addr - 0x6000];
     }
     if (addr >= 0x8000) {
-        if (mapper_get_type() == 4) {
+        if (get_cached_mapper_type() == 4) {
             const uint8_t *win = g_mmc3_prg_win[(addr >> 13) & 3];
             return win ? win[addr & 0x1FFF] : 0xFF;
         }
@@ -1577,7 +1577,7 @@ uint8_t nes_read(uint16_t addr) {
  * and the $2000-$401F I/O regions, which the DMC never reads from. */
 uint8_t apu_dmc_read(uint16_t addr) {
     if (addr >= 0x8000) {
-        if (mapper_get_type() == 4) {
+        if (get_cached_mapper_type() == 4) {
             const uint8_t *win = g_mmc3_prg_win[(addr >> 13) & 3];
             return win ? win[addr & 0x1FFF] : 0xFF;
         }
@@ -1589,7 +1589,7 @@ uint8_t apu_dmc_read(uint16_t addr) {
         return bank ? bank[addr - 0x8000] : 0xFF;
     }
     if (addr >= 0x6000) {
-        if (mapper_get_type() == 40) return mapper_peek_prg(addr);
+        if (get_cached_mapper_type() == 40) return mapper_peek_prg(addr);
         return g_sram[addr - 0x6000];
     }
     return 0xFF;
@@ -1821,7 +1821,7 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
     }
     if (addr >= 0x6000 && addr <= 0x7FFF) {
         /* Mapper 40 maps PRG ROM into this window; writes are not SRAM. */
-        if (mapper_get_type() == 40) return;
+        if (get_cached_mapper_type() == 40) return;
         uint8_t *slot = &g_sram[addr - 0x6000];
         if (s_ww_state != 0) wram_write_watch(addr, *slot, val);
         if (*slot != val) {
@@ -3014,7 +3014,7 @@ void nes_write_runtime_fault(const char *reason) {
 int nes_dispatch_call(uint16_t addr, int caller_bank) {
     dring_push(addr, caller_bank, 'C');
     uint16_t save_wb = g_code_window_base;
-    if (addr >= 0x8000 || (mapper_get_type() == 40 && addr >= 0x6000))
+    if (addr >= 0x8000 || (get_cached_mapper_type() == 40 && addr >= 0x6000))
         g_code_window_base = addr & 0xE000;
 #ifdef _MSC_VER
     if (addr == 0 && getenv("NESRECOMP_BRK_CTX")) {
