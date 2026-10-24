@@ -1,7 +1,12 @@
 /*
  * runtime.c — NES memory map, PPU register stubs, hardware I/O
  */
+#define NES_RUNTIME_NO_INLINE_MEM 1
 #include "nes_runtime.h"
+uint8_t g_open_bus = 0;
+int g_runtime_read_hooks_active = 0;
+int g_runtime_write_hooks_active = 0;
+#define s_open_bus g_open_bus
 #include "debug_server.h"
 #include "mapper.h"
 #include "logger.h"
@@ -482,6 +487,8 @@ void runtime_init(void) {
     nes_fring_init_dump();
     nes_foreign_trace_init_dump();
     fallback_telemetry_init();
+    if (getenv("NESRECOMP_WRITE_WATCH")) g_runtime_write_hooks_active = 1;
+    if (getenv("NESRECOMP_TRACE_AA98")) g_runtime_read_hooks_active = 1;
 }
 
 /* Deterministic VBlank simulation: fires NMI every N bus operations.
@@ -734,10 +741,8 @@ void nes_wram_trace_frame(void) {
  *   apu      full channel + frame-sequencer state (the savestate.c blind spot)
  *   mapper   bank regs + MMC3 IRQ counters (MapperState)
  *   chr      g_chr_ram (meaningful for CHR-RAM carts)
- *   sram     $6000-$7FFF battery RAM
  *   openbus  the CPU data-bus latch
- * EXCLUDED (host-only, per the doc): SDL/audio, DRC ring, fibers, fn pointers. */
-static uint8_t s_open_bus;            /* tentative fwd decl; defined (=0) later in this TU */
+ */
 static FILE *s_cosim_f = NULL;
 static int   s_cosim_state = -1;      /* -1 unqueried, 0 off, 1 on */
 static uint64_t s_cosim_chain = 1469598103934665603ULL;  /* FNV offset basis */
@@ -1427,12 +1432,6 @@ void runtime_reset_vblank_depth(void) {
     s_vblank_pending = 0;
 }
 
-/* Open bus: the CPU data bus retains the last value driven onto it (by any read
- * or write). Reads of unmapped / write-only regions return this stale value,
- * NOT a constant 0/0xFF. NESdev "Open bus behavior" / "PPU registers". The
- * nes_read wrapper updates it after every read; nes_write updates it on writes. */
-static uint8_t s_open_bus = 0;
-
 /* PPU I/O latch: the PPU's internal data-bus latch, refreshed by any PPU
  * register write and by reads that drive the bus ($2004/$2007). $2002 reads
  * return the PPU status in bits 7-5 and this latch (decay) in bits 4-0 — the
@@ -1540,12 +1539,20 @@ static uint8_t nes_read_inner(uint16_t addr) {
     return s_open_bus;   /* unmapped $4020-$5FFF: open bus */
 }
 
-/* Open-bus tracking wrapper: every CPU read drives its result onto the data
- * bus, so unmapped/write-only reads see the most recent value. */
-uint8_t nes_read(uint16_t addr) {
+/* Open-bus tracking wrapper (slow-path fallback) */
+uint8_t nes_read_slow(uint16_t addr) {
     uint8_t v = nes_read_inner(addr);
     s_open_bus = v;
     return v;
+}
+
+uint8_t nes_read(uint16_t addr) {
+    if (__builtin_expect(addr < 0x2000u && !g_runtime_read_hooks_active, 1)) {
+        uint8_t v = g_ram[addr & 0x07FFu];
+        g_open_bus = v;
+        return v;
+    }
+    return nes_read_slow(addr);
 }
 
 /* Side-effect-free PRG/SRAM read used by the APU DMC unit to DMA-fetch DPCM
@@ -1681,7 +1688,7 @@ void nes_trace_sram_fetch(uint16_t addr, uint8_t val) {
     lines++;
 }
 
-void nes_write(uint16_t addr, uint8_t val) {
+void nes_write_slow(uint16_t addr, uint8_t val) {
     bus_tick();
     s_open_bus = val;   /* writes also drive the data bus (open-bus tracking) */
 
@@ -1805,12 +1812,21 @@ void nes_write(uint16_t addr, uint8_t val) {
     if (addr >= 0x8000) { mapper_write(addr, val); return; }
 }
 
-uint16_t nes_read16(uint16_t addr) {
-    return (uint16_t)nes_read(addr) | ((uint16_t)nes_read(addr + 1) << 8);
+void nes_write(uint16_t addr, uint8_t val) {
+    if (__builtin_expect(addr < 0x0800u && (addr & 0xFE00u) != 0x0200u && !g_runtime_write_hooks_active, 1)) {
+        g_open_bus = val;
+        g_ram[addr] = val;
+        return;
+    }
+    nes_write_slow(addr, val);
 }
 
-uint16_t nes_read16zp(uint8_t zp) {
-    return (uint16_t)g_ram[zp] | ((uint16_t)g_ram[(uint8_t)(zp + 1)] << 8);
+uint16_t nes_read16zp(uint8_t zp_addr) {
+    return (uint16_t)g_ram[zp_addr] | ((uint16_t)g_ram[(uint8_t)(zp_addr + 1)] << 8);
+}
+
+uint16_t nes_read16(uint16_t addr) {
+    return (uint16_t)nes_read(addr) | ((uint16_t)nes_read(addr + 1) << 8);
 }
 
 uint16_t nes_read16_jmpbug(uint16_t addr) {

@@ -27,8 +27,40 @@ extern uint8_t      g_ppu_nt[0x1000];  /* Nametable RAM $2000-$2FFF */
 extern const uint32_t g_nes_palette[64]; /* Renderer ARGB8888 system palette */
 
 /* ---- Memory Interface ---- */
+extern uint8_t g_open_bus;
+extern int g_runtime_read_hooks_active;
+extern int g_runtime_write_hooks_active;
+
+uint8_t nes_read_slow(uint16_t addr);
+void    nes_write_slow(uint16_t addr, uint8_t val);
+
+#ifndef NES_RUNTIME_NO_INLINE_MEM
+static inline uint8_t nes_read(uint16_t addr) {
+    if (__builtin_expect(addr < 0x2000u && !g_runtime_read_hooks_active, 1)) {
+        uint8_t v = g_ram[addr & 0x07FFu];
+        g_open_bus = v;
+        return v;
+    }
+    return nes_read_slow(addr);
+}
+
+static inline void nes_write(uint16_t addr, uint8_t val) {
+    if (__builtin_expect(addr < 0x0800u && (addr & 0xFE00u) != 0x0200u && !g_runtime_write_hooks_active, 1)) {
+        g_open_bus = val;
+        g_ram[addr] = val;
+        return;
+    }
+    nes_write_slow(addr, val);
+}
+
+static inline uint16_t nes_read16zp(uint8_t zp_addr) {
+    return (uint16_t)g_ram[zp_addr] | ((uint16_t)g_ram[(uint8_t)(zp_addr + 1)] << 8);
+}
+#else
 uint8_t  nes_read(uint16_t addr);
 void     nes_write(uint16_t addr, uint8_t val);
+uint16_t nes_read16zp(uint8_t zp_addr);
+#endif
 
 /* Hooked read emitted by the recompiler for game.toml [[ram_read_hook]]
  * addresses (absolute and, with `indexed = true`, absolute-indexed reads).
@@ -39,7 +71,6 @@ static inline uint8_t nes_read_hooked(uint16_t pc, uint16_t addr) {
     return game_ram_read_hook(pc, addr, nes_read(addr));
 }
 uint16_t nes_read16(uint16_t addr);       /* Read 16-bit little-endian */
-uint16_t nes_read16zp(uint8_t zp_addr);  /* Zero-page 16-bit (wraps at $FF) */
 
 /* JMP (indirect) NMOS 6502 page-wrap erratum: when the indirect operand is
  * $xxFF, the high byte is fetched from $xx00 (same page) instead of $(xx+1)00.
