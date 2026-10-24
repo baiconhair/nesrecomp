@@ -4176,18 +4176,81 @@ static void emit_dispatch(FILE *f, const EmittedWrapper *wrappers, int wrapper_c
      * declarations, which MSVC tolerates but clang/gcc reject under C99+. */
     emit_forward_decls(f, wrappers, wrapper_count, rom);
 
+    /* Emit partitioned dispatch functions per bank (dispatch_bank_00 .. dispatch_bank_NN)
+     * Each function is small (<14 KB), friendly to L1 instruction cache and WebAssembly JITs. */
+    for (int b = 0; b < rom->prg_banks; b++) {
+        fprintf(f, "static int dispatch_bank_%02d(uint16_t _cpu_addr, uint16_t addr, int _bank) {\n", b);
+        fprintf(f, "    switch (addr) {\n");
+
+        for (int i = 0; i < wrapper_count; i++) {
+            if (wrappers[i].bank != b) continue;
+            uint16_t addr = wrappers[i].addr;
+
+            bool already = false;
+            for (int j = 0; j < i; j++) {
+                if (wrappers[j].bank == b && wrappers[j].addr == addr) {
+                    already = true;
+                    break;
+                }
+            }
+            if (already) continue;
+
+            char nm[32];
+            format_func_name(nm, sizeof nm, addr, b, fixed_bank);
+            fprintf(f, "        case 0x%04X: %s(); return 1;\n", addr, nm);
+        }
+
+        /* Fixed-bank alias for switchable slots ($8000-$BFFF) */
+        if (b == fixed_bank) {
+            for (int fi = 0; fi < wrapper_count; fi++) {
+                if (wrappers[fi].bank == fixed_bank && wrappers[fi].addr >= 0xC000) {
+                    uint16_t sw_alias = wrappers[fi].addr - 0x4000;
+                    bool already = false;
+                    for (int j = 0; j < wrapper_count; j++) {
+                        if (wrappers[j].bank == fixed_bank && wrappers[j].addr == sw_alias) {
+                            already = true;
+                            break;
+                        }
+                    }
+                    if (!already) {
+                        for (int k = 0; k < fi; k++) {
+                            if (wrappers[k].bank == fixed_bank && wrappers[k].addr >= 0xC000 &&
+                                (wrappers[k].addr - 0x4000) == sw_alias) {
+                                already = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!already) {
+                        char nm[32];
+                        format_func_name(nm, sizeof nm, wrappers[fi].addr, fixed_bank, fixed_bank);
+                        fprintf(f, "        case 0x%04X: %s(); return 1;\n", sw_alias, nm);
+                    }
+                }
+            }
+        }
+
+        if (rom->mapper == 4 || rom->mapper == 40)
+            fprintf(f, "        default: return nes_interp_dispatch_bank(_cpu_addr, addr, _bank);\n");
+        else if (rom->mapper == 66)
+            fprintf(f, "        default: return nes_interp_dispatch_bank(addr, addr, _bank);\n");
+        else
+            fprintf(f, "        default: return nes_interp_dispatch(addr);\n");
+        fprintf(f, "    }\n");
+        fprintf(f, "}\n\n");
+    }
+
+    fprintf(f, "typedef int (*dispatch_bank_fn)(uint16_t _cpu_addr, uint16_t addr, int _bank);\n");
+    fprintf(f, "static const dispatch_bank_fn s_bank_dispatchers[%d] = {\n", rom->prg_banks);
+    for (int b = 0; b < rom->prg_banks; b++) {
+        fprintf(f, "    dispatch_bank_%02d%s\n", b, (b + 1 < rom->prg_banks) ? "," : "");
+    }
+    fprintf(f, "};\n\n");
+
     fprintf(f,
         "int call_by_address_cb(uint16_t addr, int _caller_bank) {\n"
     );
 
-    /* MMC3 (mapper 4): 8KB address remapping for dispatch.
-     * The recompiler generates code at 16KB offsets ($8000 or $A000), but
-     * MMC3 swaps 8KB banks independently via R6 ($8000-$9FFF) and R7
-     * ($A000-$BFFF). When R6 is odd, $8000-$9FFF contains the upper 8KB
-     * of a 16KB bank — the recompiler generated this at $A000 offset.
-     * Remap the address so the dispatch finds the right function. */
-    /* Reject sub-$8000 addresses — these are never valid code targets on NES.
-     * They come from data-as-code false positives in the function finder. */
     if (rom->mapper == 40) {
         fprintf(f,
             "    /* Mapper 40: map raw CPU windows to physical-8KB identities. */\n"
@@ -4231,152 +4294,32 @@ static void emit_dispatch(FILE *f, const EmittedWrapper *wrappers, int wrapper_c
         );
     } else if (rom->mapper == 66) {
         fprintf(f,
-            "    /* GxROM (mapper 66): the entire 32KB window ($8000-$FFFF) is a unit.\n"
-            "     * The recompiler emits two bank files per window — even=lower 16KB,\n"
-            "     * odd=upper 16KB.  At runtime g_current_bank tracks the lower-half\n"
-            "     * (even) index.  For dispatches into $C000+ we have to look up the\n"
-            "     * paired upper bank (g_current_bank | 1), not the current value, or\n"
-            "     * the inner switch's default fires forever.  Mirrors the compile-time\n"
-            "     * gxrom_paired_bank() logic in code_generator's emit_call_target. */\n"
+            "    /* GxROM (mapper 66): the entire 32KB window ($8000-$FFFF) is a unit. */\n"
+            "    uint16_t _cpu_addr = addr;\n"
             "    int _bank = (addr >= 0xC000) ? (g_current_bank | 1) : g_current_bank;\n"
         );
+    } else if (rom->mapper != 40) {
+        fprintf(f,
+            "    uint16_t _cpu_addr = addr;\n"
+            "    int _bank = g_current_bank;\n"
+        );
     }
 
     fprintf(f,
-        "_dispatch_retry:\n"
-        "    switch (addr) {\n"
+        "    if ((unsigned)_bank < %d && s_bank_dispatchers[_bank]) {\n"
+        "        return s_bank_dispatchers[_bank](_cpu_addr, addr, _bank);\n"
+        "    }\n",
+        rom->prg_banks
     );
 
-    /* Emit one case per unique address. For addresses with multiple bank
-     * variants (switchable banks), emit an inner switch on g_current_bank. */
-    for (int i = 0; i < wrapper_count; i++) {
-        uint16_t addr = wrappers[i].addr;
-
-        /* Skip if already emitted (seen earlier in the list) */
-        bool already = false;
-        for (int j = 0; j < i; j++)
-            if (wrappers[j].addr == addr) {
-                already = true;
-                break;
-            }
-        if (already) continue;
-
-        /* Collect all bank variants for this address */
-        int variants[32];
-        int nv = 0;
-        for (int j = i; j < wrapper_count && nv < 32; j++)
-            if (wrappers[j].addr == addr)
-                variants[nv++] = wrappers[j].bank;
-        if (nv == 0) continue;
-
-        fprintf(f, "        case 0x%04X:\n", addr);
-
-        if (nv == 1) {
-            char nm[32];
-            format_func_name(nm, sizeof nm, addr, variants[0], fixed_bank);
-            /* MMC3: a single-variant switchable-region ($8000-$BFFF) address must
-             * STILL verify the live bank.  An indirectly-dispatched address (e.g. a
-             * boot-script handler pointer reached via JMP ($6038)) can be hit under
-             * a DIFFERENT live bank, where that CPU address holds a different
-             * routine.  An unconditional call silently runs the wrong bank's code
-             * (Kirby: $A295 dispatched with live $A000=bank30 was running bank17's
-             * $A295, which limped on via the caller-bank fallback).  Guard on _bank;
-             * on a live-bank mismatch fall through to interp, which reads the live
-             * bank correctly.  Gated to mapper 4 so non-MMC3 output is unchanged. */
-            if (rom->mapper == 4 && addr >= 0x8000 && addr < 0xC000) {
-                fprintf(f, "            switch (_bank) {\n");
-                fprintf(f, "                case %d: %s(); break;\n", variants[0], nm);
-                fprintf(f, "                default: return nes_interp_dispatch_bank(_cpu_addr, addr, _bank);\n");
-                fprintf(f, "            }\n");
-                fprintf(f, "            break;\n");
-            } else {
-                fprintf(f, "            %s(); break;\n", nm);
-            }
-        } else {
-            /* Multiple bank variants: dispatch by current bank.
-             * For MMC3, use _bank which selects g_mmc3_bank_a000 for
-             * $A000-$BFFF addresses and g_current_bank for $8000-$9FFF.
-             * For GxROM, use _bank which pairs $C000+ to (current | 1). */
-            if (rom->mapper == 4 || rom->mapper == 40 || rom->mapper == 66)
-                fprintf(f, "            switch (_bank) {\n");
-            else
-                fprintf(f, "            switch (g_current_bank) {\n");
-
-            /* Check if bank 15 (fixed) is already a variant. If not, and if the
-             * fixed-bank equivalent (addr + $4000) exists, add a bank-15 alias.
-             * This handles the case where the game maps bank15 into the switchable
-             * slot ($8000-$BFFF) and calls switchable addresses that alias to
-             * fixed-bank functions (switchable $XXXX = fixed $XXXX+$4000). */
-            bool has_fb15 = false;
-            for (int v = 0; v < nv; v++)
-                if (variants[v] == fixed_bank) { has_fb15 = true; break; }
-            if (!has_fb15 && addr >= 0x8000 && addr <= 0xBFFF) {
-                uint16_t fb_equiv = addr + 0x4000;
-                for (int fi = 0; fi < wrapper_count; fi++) {
-                    if (wrappers[fi].addr == fb_equiv &&
-                        wrappers[fi].bank == fixed_bank) {
-                        fprintf(f, "                case %d: func_%04X(); break;\n",
-                                fixed_bank, fb_equiv);
-                        break;
-                    }
-                }
-            }
-
-            bool has_default = false;
-            for (int v = 0; v < nv; v++) {
-                int bk = variants[v];
-                char nm[32];
-                format_func_name(nm, sizeof nm, addr, bk, fixed_bank);
-                if (bk == fixed_bank && addr >= 0xC000) {
-                    fprintf(f, "                default: %s(); break;\n", nm);
-                    has_default = true;
-                } else
-                    fprintf(f, "                case %d: %s(); break;\n", bk, nm);
-            }
-            if (!has_default) {
-                /* Inner-switch miss: the address has variants but none for the
-                 * active runtime bank.  Try the MMC3 R6-odd alias first, then the
-                 * caller-bank fallback (cross-8KB calls whose g_current_bank was
-                 * stale resolve to the caller's own 16KB bank), then interp. */
-                if (rom->mapper == 4 || rom->mapper == 40)
-                    /* No caller-bank / r6-odd retries here: those heuristics
-                     * predate window-resolved dispatch (g_mmc3_win_bank8k) and
-                     * redirect a clean "variant not generated" miss into a
-                     * DIFFERENT bank's code (measured on SMB3: sound-engine
-                     * dispatches at $B293 ran bank-13 title code via the
-                     * caller-bank retry). The window-resolved bank is
-                     * authoritative; a miss goes to the interpreter, which
-                     * executes the true bytes through the live windows. */
-                    fprintf(f, "                default: return nes_interp_dispatch_bank(_cpu_addr, addr, _bank);\n");
-                else if (rom->mapper == 66)
-                    fprintf(f, "                default: return nes_interp_dispatch_bank(addr, addr, _bank);\n");
-                else
-                    fprintf(f, "                default: return nes_interp_dispatch(addr);\n");
-            }
-            fprintf(f, "            }\n");
-            fprintf(f, "            break;\n");
-        }
-    }
-
-    /* Extra_label secondary entries — add dispatch cases for their ROM addresses */
     if (rom->mapper == 4 || rom->mapper == 40)
-        fprintf(f,
-            "        default:\n"
-            "            return nes_interp_dispatch_bank(_cpu_addr, addr, _bank);\n"
-        );
+        fprintf(f, "    return nes_interp_dispatch_bank(_cpu_addr, addr, _bank);\n");
     else if (rom->mapper == 66)
-        fprintf(f,
-            "        default:\n"
-            "            return nes_interp_dispatch_bank(addr, addr, _bank);\n"
-        );
+        fprintf(f, "    return nes_interp_dispatch_bank(addr, addr, _bank);\n");
     else
-        fprintf(f,
-            "        default:\n"
-            "            return nes_interp_dispatch(addr);\n"
-        );
+        fprintf(f, "    return nes_interp_dispatch(addr);\n");
+
     fprintf(f,
-        "    }\n"
-        "    return 1;\n"
         "}\n\n"
         "/* Legacy entry: no caller-bank hint (JMP-indirect, interp, debug server).\n"
         " * Depth-counted so deferred JMP-tail targets get driven (see runtime.c). */\n"
