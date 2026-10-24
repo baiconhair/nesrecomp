@@ -487,7 +487,20 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
     }
 }
 
+static float s_smoothstep_24[25];
+static int   s_smoothstep_inited = 0;
+
+static void init_smoothstep_lut(void) {
+    if (s_smoothstep_inited) return;
+    for (int d = 0; d <= 24; d++) {
+        float t = (float)d / 24.0f;
+        s_smoothstep_24[d] = t * t * (3.0f - 2.0f * t);
+    }
+    s_smoothstep_inited = 1;
+}
+
 static void render_frame_native(uint32_t *framebuf, int stride) {
+    init_smoothstep_lut();
     g_render_irq_fired = 0;
     g_render_irq_scanline = -1;
     g_render_irq_chr_changed = 0;
@@ -1219,18 +1232,15 @@ render_sprites:
                 float pix_alpha = spr_alpha;
                 if (spr_eligible && g_render_width > 256) {
                     /* Spatial 4:3 border fade (dissolves sprites smoothly at left/right edges) */
-                    const float border_fade_w = 24.0f;
                     int left_edge = (!(row_mask & 0x04)) ? 8 : 0;
-                    if (px < (int)(left_edge + border_fade_w)) {
-                        float t = (float)(px - left_edge) / border_fade_w;
-                        if (t < 0.0f) t = 0.0f;
-                        if (t > 1.0f) t = 1.0f;
-                        pix_alpha *= t * t * (3.0f - 2.0f * t);
-                    } else if (px > (int)(255 - border_fade_w)) {
-                        float t = (float)(255 - px) / border_fade_w;
-                        if (t < 0.0f) t = 0.0f;
-                        if (t > 1.0f) t = 1.0f;
-                        pix_alpha *= t * t * (3.0f - 2.0f * t);
+                    if (px < left_edge + 24) {
+                        int d = px - left_edge;
+                        float f = (d <= 0) ? 0.0f : (d >= 24) ? 1.0f : s_smoothstep_24[d];
+                        pix_alpha *= f;
+                    } else if (px > 255 - 24) {
+                        int d = 255 - px;
+                        float f = (d <= 0) ? 0.0f : (d >= 24) ? 1.0f : s_smoothstep_24[d];
+                        pix_alpha *= f;
                     }
                 }
                 if (pix_alpha <= 0.001f) continue;
