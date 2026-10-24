@@ -28,7 +28,6 @@ static void               *s_sprite_suppress_user = NULL;
  * NULL by default: the render path below is then exactly the stock one. */
 static NesCustomRenderFn   s_custom_render_fn     = NULL;
 static void               *s_custom_render_user   = NULL;
-static uint32_t            s_native_scratch[256 * 240];
 static uint8_t            *s_bg_opaque_snapshot   = NULL;
 static uint32_t           *s_bg_color_snapshot    = NULL;
 static size_t              s_bg_opaque_capacity   = 0;
@@ -488,7 +487,7 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
     }
 }
 
-static void render_frame_native(uint32_t *framebuf) {
+static void render_frame_native(uint32_t *framebuf, int stride) {
     g_render_irq_fired = 0;
     g_render_irq_scanline = -1;
     g_render_irq_chr_changed = 0;
@@ -574,19 +573,28 @@ static void render_frame_native(uint32_t *framebuf) {
     uint32_t bg = g_nes_palette[g_ppu_pal[0] & 0x3F];
     if (g_widescreen_left || g_widescreen_right) {
         /* Pillarbox: pixels outside the effective span render black. */
-        for (int i = 0; i < g_render_width * 240; i++) framebuf[i] = 0xFF000000u;
+        for (int sy = 0; sy < 240; sy++) {
+            uint32_t *row = framebuf + (size_t)sy * stride;
+            for (int i = 0; i < g_render_width; i++) row[i] = 0xFF000000u;
+        }
         int span_x0 = g_widescreen_left - ws_eff_l;
         int span_w  = 256 + ws_eff_l + ws_eff_r;
         for (int sy = 0; sy < 240; sy++) {
-            uint32_t *row = framebuf + (size_t)sy * g_render_width + span_x0;
+            uint32_t *row = framebuf + (size_t)sy * stride + span_x0;
             for (int i = 0; i < span_w; i++) row[i] = bg;
         }
     } else {
-        for (int i = 0; i < g_render_width * 240; i++) framebuf[i] = bg;
+        for (int sy = 0; sy < 240; sy++) {
+            uint32_t *row = framebuf + (size_t)sy * stride;
+            for (int i = 0; i < 256; i++) row[i] = bg;
+        }
     }
     if (s_bg_opaque_width == g_render_width && s_bg_color_snapshot) {
-        memcpy(s_bg_color_snapshot, framebuf,
-               (size_t)g_render_width * 240u * sizeof(uint32_t));
+        for (int sy = 0; sy < 240; sy++) {
+            memcpy(s_bg_color_snapshot + (size_t)sy * g_render_width,
+                   framebuf + (size_t)sy * stride,
+                   (size_t)g_render_width * sizeof(uint32_t));
+        }
     }
 
     /* Only render if BG rendering is enabled ($2001 bit 3) */
@@ -845,7 +853,7 @@ static void render_frame_native(uint32_t *framebuf) {
 
             int sx = -ws_eff_l;
             int sx_end = 256 + ws_eff_r;
-            uint32_t *frame_row = framebuf + (size_t)sy * g_render_width;
+            uint32_t *frame_row = framebuf + (size_t)sy * stride;
             while (sx < sx_end) {
                 int nt_x = (origin_x + sx) & 0x1FF;  /* 9-bit wrap */
                 int pixel_col = nt_x & 7;
@@ -1201,7 +1209,7 @@ render_sprites:
                 if (priority && bg_opaque) {
                     size_t off = (size_t)py * g_render_width + fb_x;
                     if (s_bg_color_snapshot)
-                        framebuf[off] = s_bg_color_snapshot[off];
+                        framebuf[(size_t)py * stride + fb_x] = s_bg_color_snapshot[off];
                     if (g_hp && fb_x >= 0 && fb_x < g_render_width) {
                         HdPixel *hp = &g_hp[off];
                         hp->sp_has = 0;
@@ -1244,9 +1252,9 @@ render_sprites:
                     if (r > 255) r = 255;
                     if (g > 255) g = 255;
                     if (b > 255) b = 255;
-                    framebuf[off] = 0xFF000000u | (r << 16) | (g << 8) | b;
+                    framebuf[(size_t)py * stride + fb_x] = 0xFF000000u | (r << 16) | (g << 8) | b;
                 } else {
-                    framebuf[(size_t)py * g_render_width + fb_x] = spc;
+                    framebuf[(size_t)py * stride + fb_x] = spc;
                 }
                 if (g_hp && fb_x >= 0 && fb_x < g_render_width) {
                     HdPixel *hp = &g_hp[py * g_render_width + fb_x];
@@ -1306,32 +1314,26 @@ const uint8_t *ppu_renderer_get_pre_irq_chr(void) {
 
 void ppu_render_frame(uint32_t *framebuf) {
     if (!ppu_renderer_custom_render_active()) {
-        render_frame_native(framebuf);
+        render_frame_native(framebuf, g_render_width);
         return;
     }
 
-    /* Stock pass at stock geometry. Every widescreen branch in the native
-     * renderer reduces to the vanilla path with margins 0, so sprite-0 hit,
-     * IRQ splits and the bg-opacity snapshot are those of a 256-wide frame.
-     * A rendering-disabled frame returns early and keeps the previous scratch
-     * content, mirroring the stock "CRT keeps the last picture" behavior. */
+    /* Stock pass directly into centered window of widescreen framebuf.
+     * Every widescreen branch in the native renderer reduces to the vanilla
+     * path with margins 0, so sprite-0 hit, IRQ splits and the bg-opacity
+     * snapshot are those of a 256-wide frame. */
     int save_w  = g_render_width, save_l = g_widescreen_left, save_r = g_widescreen_right;
     int save_el = g_ws_eff_left, save_er = g_ws_eff_right;
     g_render_width = 256; g_widescreen_left = 0; g_widescreen_right = 0;
     g_ws_eff_left = -1;   g_ws_eff_right = -1;
-    render_frame_native(s_native_scratch);
+    for (int i = 0; i < save_w * 240; i++) framebuf[i] = 0xFF000000u;
+    render_frame_native(framebuf + save_l, save_w);
     g_render_width = save_w; g_widescreen_left = save_l; g_widescreen_right = save_r;
     g_ws_eff_left = save_el; g_ws_eff_right = save_er;
 
-    for (int i = 0; i < g_render_width * 240; i++) framebuf[i] = 0xFF000000u;
     if (s_custom_render_fn(framebuf, g_render_width, 240, g_widescreen_left,
-                           s_native_scratch, s_custom_render_user))
+                           framebuf + g_widescreen_left, s_custom_render_user))
         return;
-
-    /* Fallback: the stock frame centered in a black pillarbox. */
-    for (int y = 0; y < 240; y++)
-        memcpy(framebuf + (size_t)y * g_render_width + g_widescreen_left,
-               s_native_scratch + (size_t)y * 256, 256 * sizeof(uint32_t));
 }
 
 void ppu_renderer_draw_sprites_wide(uint32_t *out, int out_w, int native_x0,
