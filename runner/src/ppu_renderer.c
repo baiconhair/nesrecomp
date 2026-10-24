@@ -108,6 +108,7 @@ int      g_render_post_irq_chr_base = 0;
  * Mario/enemies), garbage tiles on the SMB3 world map. BG needs no snapshot
  * because its rows render in scanline order alongside the IRQ service. */
 static uint8_t s_chr_pre_irq[0x2000];
+static int     s_chr_pre_irq_valid = 0;
 int      g_render_post_irq_origin_y = 0;
 int      g_render_post_irq_phys_nt = -1;
 int      g_render_post_irq_use_hud = -1;
@@ -461,8 +462,11 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
         g_render_irq_ppuctrl_before = g_ppuctrl;
         g_render_irq_scrollx_before = g_ppuscroll_x;
         g_render_irq_scrolly_before = g_ppuscroll_y;
-        uint8_t chr_before[0x2000];
-        memcpy(chr_before, g_chr_ram, sizeof(chr_before));
+        if (!s_chr_pre_irq_valid) {
+            memcpy(s_chr_pre_irq, g_chr_ram, sizeof(s_chr_pre_irq));
+            s_chr_pre_irq_valid = 1;
+        }
+        uint32_t chr_epoch_before = mapper_get_chr_epoch();
         uint64_t v_write_epoch_before = runtime_get_ppu_v_write_epoch();
         runtime_call_irq_handler();
         /* Mid-frame $2006 writes set the PPU v register directly. The
@@ -477,7 +481,10 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
         g_render_irq_ppuctrl_after  = g_ppuctrl;
         g_render_irq_scrollx_after  = g_ppuscroll_x;
         g_render_irq_scrolly_after  = g_ppuscroll_y;
-        g_render_irq_chr_changed = memcmp(chr_before, g_chr_ram, sizeof(chr_before)) != 0;
+        g_render_irq_chr_changed = (mapper_get_chr_epoch() != chr_epoch_before);
+        if (!g_render_irq_chr_changed) {
+            s_chr_pre_irq_valid = 0;
+        }
     }
 }
 
@@ -485,6 +492,7 @@ static void render_frame_native(uint32_t *framebuf) {
     g_render_irq_fired = 0;
     g_render_irq_scanline = -1;
     g_render_irq_chr_changed = 0;
+    s_chr_pre_irq_valid = 0;
 #if RECOMP_RENDER_DIAG
     g_ppu_render_calls++;
     g_ppu_render_last_mask  = g_ppumask;
@@ -521,9 +529,6 @@ static void render_frame_native(uint32_t *framebuf) {
     HdPixel *g_hp = NULL;
     if (hdpack_recording()) { hdpack_frame_begin(); g_hp = hdpack_pixels(); }
 
-    /* Pre-IRQ CHR snapshot for the sprite pass (see s_chr_pre_irq). Taken
-     * before any scanline-IRQ service can rebank the live window. */
-    memcpy(s_chr_pre_irq, g_chr_ram, sizeof(s_chr_pre_irq));
     uint8_t render_oam[0x100];
     uint16_t render_oam_x16[64];
     uint8_t render_start_mask = g_ppumask;
@@ -1160,7 +1165,7 @@ render_sprites:
              * at frame start; only rows after the IRQ see the live window. */
             const uint8_t *chr_src =
                 (g_render_irq_fired && py >= g_render_irq_scanline + 1)
-                    ? g_chr_ram : s_chr_pre_irq;
+                    ? g_chr_ram : (s_chr_pre_irq_valid ? s_chr_pre_irq : g_chr_ram);
             uint8_t lo = chr_src[chr_off];
             uint8_t hi = chr_src[chr_off + 8];
 
@@ -1296,7 +1301,7 @@ int ppu_renderer_custom_render_active(void) {
 }
 
 const uint8_t *ppu_renderer_get_pre_irq_chr(void) {
-    return s_chr_pre_irq;
+    return s_chr_pre_irq_valid ? s_chr_pre_irq : g_chr_ram;
 }
 
 void ppu_render_frame(uint32_t *framebuf) {
