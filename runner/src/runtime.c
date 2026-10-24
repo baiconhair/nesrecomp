@@ -314,7 +314,9 @@ static int s_scroll_trace_idx = 0;
 static int s_scroll_trace_count = 0;
 
 static void ppu_trace_init(void) {
-    s_ppu_trace = fopen("C:/temp/ppu_trace.csv", "w");
+    const char *csv_path = getenv("NESRECOMP_PPU_TRACE_CSV");
+    if (!csv_path || !*csv_path) return;
+    s_ppu_trace = fopen(csv_path, "w");
     if (s_ppu_trace) {
         fprintf(s_ppu_trace, "DIR,ADDR,VALUE,PC,FRAME\n");
         fflush(s_ppu_trace);

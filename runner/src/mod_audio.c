@@ -21,10 +21,18 @@ typedef struct ModAudioVoice {
 
 static ModAudioClipSlot s_clips[MOD_AUDIO_MAX_CLIPS];
 static ModAudioVoice s_voices[MOD_AUDIO_MAX_VOICES];
+static int s_active_voice_count = 0;
 static unsigned s_replace_cursor;
 static NESModAudioStreamRender s_stream_render;
 static NESModAudioStreamReset s_stream_reset;
 static void *s_stream_user;
+
+static void voice_clear(ModAudioVoice *voice) {
+    if (voice->clip != NES_MOD_AUDIO_CLIP_INVALID) {
+        memset(voice, 0, sizeof(*voice));
+        if (s_active_voice_count > 0) s_active_voice_count--;
+    }
+}
 
 static ModAudioClipSlot *clip_slot(NESModAudioClip clip)
 {
@@ -64,7 +72,7 @@ void nes_mod_audio_unregister(NESModAudioClip clip)
 
     for (i = 0; i < MOD_AUDIO_MAX_VOICES; ++i) {
         if (s_voices[i].clip == clip)
-            memset(&s_voices[i], 0, sizeof(s_voices[i]));
+            voice_clear(&s_voices[i]);
     }
     free(slot->samples);
     memset(slot, 0, sizeof(*slot));
@@ -85,6 +93,8 @@ int nes_mod_audio_play(NESModAudioClip clip, int gain_percent)
     if (i == MOD_AUDIO_MAX_VOICES) {
         i = (int)s_replace_cursor;
         s_replace_cursor = (s_replace_cursor + 1u) % MOD_AUDIO_MAX_VOICES;
+    } else {
+        s_active_voice_count++;
     }
     s_voices[i].clip = clip;
     s_voices[i].position = 0;
@@ -115,6 +125,8 @@ int nes_mod_audio_play_loop(NESModAudioClip clip, int gain_percent)
     if (i == MOD_AUDIO_MAX_VOICES) {
         i = (int)s_replace_cursor;
         s_replace_cursor = (s_replace_cursor + 1u) % MOD_AUDIO_MAX_VOICES;
+    } else {
+        s_active_voice_count++;
     }
     s_voices[i].clip = clip;
     s_voices[i].position = 0;
@@ -128,13 +140,14 @@ void nes_mod_audio_stop_loop(NESModAudioClip clip)
     int i;
     for (i = 0; i < MOD_AUDIO_MAX_VOICES; ++i) {
         if (s_voices[i].clip == clip && s_voices[i].looping)
-            memset(&s_voices[i], 0, sizeof(s_voices[i]));
+            voice_clear(&s_voices[i]);
     }
 }
 
 void nes_mod_audio_stop_all(void)
 {
     memset(s_voices, 0, sizeof(s_voices));
+    s_active_voice_count = 0;
     s_replace_cursor = 0;
     if (s_stream_reset) s_stream_reset(s_stream_user);
 }
@@ -169,7 +182,9 @@ void nes_mod_audio_mix(int16_t *dst, int frame_count)
 {
     int i, v;
     if (!dst || frame_count <= 0) return;
+    if (!s_stream_render && s_active_voice_count == 0) return;
     if (s_stream_render) mix_stream(dst, frame_count);
+    if (s_active_voice_count == 0) return;
 
     for (i = 0; i < frame_count; ++i) {
         int mixed = dst[i];
@@ -179,7 +194,7 @@ void nes_mod_audio_mix(int16_t *dst, int frame_count)
             if (voice->clip == NES_MOD_AUDIO_CLIP_INVALID) continue;
             slot = clip_slot(voice->clip);
             if (!slot || voice->position >= slot->frame_count) {
-                memset(voice, 0, sizeof(*voice));
+                voice_clear(voice);
                 continue;
             }
             mixed += ((int)slot->samples[voice->position++] *
@@ -188,7 +203,7 @@ void nes_mod_audio_mix(int16_t *dst, int frame_count)
                 if (voice->looping)
                     voice->position = 0;
                 else
-                    memset(voice, 0, sizeof(*voice));
+                    voice_clear(voice);
             }
         }
         if (mixed > 32767) mixed = 32767;

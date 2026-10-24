@@ -220,6 +220,7 @@ static void mmc3_apply_chr(void) {
         memcpy(g_chr_ram + 0x1800, s_chr_rom_data + (size_t)r1 * 0x0400, 0x0800);
     }
 
+#if NESRECOMP_TRACE
     /* Record CHR bank change in trace ring buffer */
     ChrTraceEntry *e = &s_chr_trace[s_chr_trace_idx];
     e->frame = g_frame_count;
@@ -229,6 +230,7 @@ static void mmc3_apply_chr(void) {
     e->caller = g_last_recomp_func;
     s_chr_trace_idx = (s_chr_trace_idx + 1) % CHR_TRACE_SIZE;
     if (s_chr_trace_count < CHR_TRACE_SIZE) s_chr_trace_count++;
+#endif
     if (s_mapper_trace) {
         fprintf(s_mapper_trace,
                 "MMC3_CHR,sel=%02X,R0=%d,R1=%d,R2=%d,R3=%d,R4=%d,R5=%d,F=%llu,caller=%s\n",
