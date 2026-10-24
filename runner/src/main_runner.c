@@ -2209,6 +2209,11 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--benchmark-warmup") == 0 && i+1 < argc) s_benchmark_warmup = atoi(argv[++i]);
         else if (strcmp(argv[i], "--benchmark-output") == 0 && i+1 < argc) s_benchmark_output = argv[++i];
         else if (strcmp(argv[i], "--benchmark-breakdown") == 0) s_benchmark_breakdown = 1;
+        else if (strcmp(argv[i], "--fast-apu") == 0) {
+            int en = 1;
+            if (i+1 < argc && (strcmp(argv[i+1], "0") == 0 || strcmp(argv[i+1], "1") == 0)) en = atoi(argv[++i]);
+            apu_set_fast_mode(en != 0);
+        }
         else {
             /* Offer remaining args to the game-specific handler */
             const char *val = (i+1 < argc && (argv[i+1][0] != '-' || strcmp(argv[i+1], "-") == 0)) ? argv[i+1] : NULL;

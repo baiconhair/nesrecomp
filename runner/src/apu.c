@@ -230,6 +230,15 @@ void apu_set_output_active(bool active) {
     s_output_active = active;
 }
 
+static bool s_fast_apu = false;
+static int  s_fast_cycles = 0;
+void apu_set_fast_mode(bool fast) {
+    s_fast_apu = fast;
+}
+bool apu_get_fast_mode(void) {
+    return s_fast_apu;
+}
+
 /* Phase 0 diagnostics: apu_generate starvation counters */
 static uint64_t s_apu_starve_events  = 0;
 static uint64_t s_apu_starve_samples = 0;
@@ -732,6 +741,34 @@ void apu_clock_cycles(int cpu_cycles) {
         for (int c = 0; c < cpu_cycles; c++) {
             advance_frame_seq();
             apu_step_channels(1.0f);
+        }
+        return;
+    }
+    if (s_fast_apu && !s_shadow_cached && !s_t0_cached) {
+        for (int c = 0; c < cpu_cycles; c++) {
+            advance_frame_seq();
+        }
+        s_fast_cycles += cpu_cycles;
+        s_out_acc += (float)cpu_cycles;
+        while (s_out_acc >= CYC_PER_SAMPLE) {
+            s_out_acc -= CYC_PER_SAMPLE;
+            if (s_fast_cycles > 0) {
+                apu_step_channels((float)s_fast_cycles);
+                s_fast_cycles = 0;
+            }
+            float sample = mix_sample_f(NULL);
+            float y1 = s_hpf_a1 * (s_hpf_y1 + sample - s_hpf_x1);
+            float y2 = s_hpf_a2 * (s_hpf_y2 + y1 - s_hpf_y1);
+            s_hpf_x1 = sample;
+            s_hpf_y1 = y1;
+            s_hpf_y2 = y2;
+            if (y2 >  32767.0f) y2 =  32767.0f;
+            if (y2 < -32767.0f) y2 = -32767.0f;
+            ring_push((int16_t)y2);
+        }
+        if (s_fast_cycles > 0) {
+            apu_step_channels((float)s_fast_cycles);
+            s_fast_cycles = 0;
         }
         return;
     }
