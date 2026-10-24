@@ -244,6 +244,7 @@ static uint8_t s_rb_rows[4];
 static int     s_rb_resim_audio_mark = -1;
 static Uint64  s_rb_tick_t0 = 0;        /* admit time of the running tick */
 static uint8_t s_rb_local_test_pad(void);
+static void update_apu_output_state(void);
 
 #ifdef NESRECOMP_NET
 static void rb_on_publish(const uint8_t *rows, int slots, int replay) {
@@ -251,6 +252,7 @@ static void rb_on_publish(const uint8_t *rows, int slots, int replay) {
     for (int i = 0; i < slots && i < 4; ++i) s_rb_rows[i] = rows[i];
     s_rb_rows_valid = 1;
     s_rb_tick_replay = replay ? 1 : 0;
+    update_apu_output_state();
 }
 
 /* Resim audio goes to scratch: everything the replayed ticks push into the
@@ -862,6 +864,10 @@ static void watch_render_frame(void) {
 
 /* ---- Audio state ---- */
 static SDL_AudioDeviceID  s_audio_dev = 0;
+static void update_apu_output_state(void) {
+    int audio_active = (s_audio_dev != 0) && !turbo_active() && !headless_run_active() && !s_rb_tick_replay;
+    apu_set_output_active(audio_active != 0);
+}
 #define AUDIO_SAMPLES_PER_FRAME 735
 #define AUDIO_MAX_SAMPLES_PER_FRAME 900
 #define AUDIO_SOURCE_RATE        44100.0
@@ -1307,6 +1313,8 @@ void nes_vblank_callback(void) {
         zapper_mouse_to_nes(mx, my);
         g_zapper_trigger = (buttons & SDL_BUTTON_LMASK) ? 1 : 0;
     }
+
+    update_apu_output_state();
 
     /* Update controllers from keyboard state via configurable keybinds */
     if (!headless_run_active()) {
@@ -2389,6 +2397,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
             rc.stretch_enable = 0;
             s_bridge_ready = (rab_init(&s_bridge, &rc) == 0);
             SDL_PauseAudioDevice(s_audio_dev, 0); /* start playback */
+            update_apu_output_state();
             printf("[APU] Audio device opened: %d Hz, %d ch  (bridge=%s, target=%.0fms)\n",
                    got.freq, got.channels, s_bridge_ready ? "on" : "FAILED", rc.target_ms);
             if (recomp_audio_debug_init())
@@ -2573,7 +2582,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 #endif
 
     /* Unreachable for most games, but clean up anyway */
-    if (s_audio_dev) { SDL_CloseAudioDevice(s_audio_dev); s_audio_dev = 0; }
+    if (s_audio_dev) { SDL_CloseAudioDevice(s_audio_dev); s_audio_dev = 0; update_apu_output_state(); }
     if (s_bridge_ready) { rab_free(&s_bridge); s_bridge_ready = 0; }
     if (s_audio_mtx) { SDL_DestroyMutex(s_audio_mtx); s_audio_mtx = NULL; }
     save_ram_flush();

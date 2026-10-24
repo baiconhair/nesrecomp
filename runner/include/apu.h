@@ -6,6 +6,7 @@
 #include <stdbool.h>
 
 void    apu_init(void);
+void    apu_set_output_active(bool active);
 void    apu_write(uint16_t addr, uint8_t val);
 uint8_t apu_read_status(void);
 

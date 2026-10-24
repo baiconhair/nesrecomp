@@ -217,6 +217,19 @@ static float s_hpf_x1 = 0.0f;
 static float s_hpf_y1 = 0.0f;
 static float s_hpf_y2 = 0.0f;
 
+static bool s_output_active = false;
+void apu_set_output_active(bool active) {
+    if (active && !s_output_active) {
+        s_out_acc = 0.0f;
+        s_mix_acc = 0.0f;
+        s_mix_n = 0;
+        s_hpf_x1 = 0.0f;
+        s_hpf_y1 = 0.0f;
+        s_hpf_y2 = 0.0f;
+    }
+    s_output_active = active;
+}
+
 /* Phase 0 diagnostics: apu_generate starvation counters */
 static uint64_t s_apu_starve_events  = 0;
 static uint64_t s_apu_starve_samples = 0;
@@ -462,6 +475,7 @@ void apu_init(void) {
     memset(s_t0_acc, 0, sizeof(s_t0_acc));
     s_hpf_x1 = 0.0f; s_hpf_y1 = 0.0f; s_hpf_y2 = 0.0f;
     s_apu_starve_events = 0; s_apu_starve_samples = 0;
+    s_output_active = false;
 
     /* Arm the (default-OFF) verified-enhancement audio shadow. */
     apu_shadow_init();
@@ -714,6 +728,13 @@ void apu_clock_cycles(int cpu_cycles) {
     }
     if (s_shadow_cached < 0) s_shadow_cached = apu_shadow_enabled();
     if (s_t0_cached < 0)     s_t0_cached = recomp_audio_debug_enabled() ? 1 : 0;
+    if (!s_output_active && !s_shadow_cached && !s_t0_cached) {
+        for (int c = 0; c < cpu_cycles; c++) {
+            advance_frame_seq();
+            apu_step_channels(1.0f);
+        }
+        return;
+    }
     for (int c = 0; c < cpu_cycles; c++) {
         advance_frame_seq();
         apu_step_channels(1.0f);
