@@ -310,6 +310,31 @@ int coroutine_get_current_channel(void) {
     return s_current_channel;
 }
 
+#elif defined(__ANDROID__)
+/* Android Bionic does not support ucontext. Stubs for games that do not use coroutines. */
+int coroutine_scheduler_setjmp(void) { return 0; }
+void coroutine_yield(void) {}
+void coroutine_resume(int channel) { (void)channel; }
+void coroutine_set_channel(int channel) { (void)channel; }
+void coroutine_start(int channel, uint16_t addr) { (void)channel; (void)addr; }
+int coroutine_is_active(void) { return 0; }
+int coroutine_has_context(int channel) { (void)channel; return 0; }
+void coroutine_get_debug_counters(int *yields, int *resumes, int *starts,
+                                   uint8_t *yield_sp, uint8_t *resume_sp) {
+    if (yields) *yields = 0;
+    if (resumes) *resumes = 0;
+    if (starts) *starts = 0;
+    if (yield_sp) *yield_sp = 0;
+    if (resume_sp) *resume_sp = 0;
+}
+void coroutine_get_sched_trace(int *out_count, int *out_idx) {
+    if (out_count) *out_count = 0;
+    if (out_idx) *out_idx = 0;
+}
+const SchedTraceEntry *coroutine_get_sched_trace_buf(void) { return NULL; }
+int coroutine_get_current_channel(void) { return -1; }
+int coroutine_restart_requested(void) { return 0; }
+
 #else
 /* POSIX implementation using ucontext_t */
 #define _XOPEN_SOURCE 600

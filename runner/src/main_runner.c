@@ -1172,6 +1172,10 @@ static void benchmark_write_results(Uint64 end_counter) {
 
 /* ---- VBlank callback (called from ppu_read_reg when $2002 bit7 fires) ---- */
 void nes_vblank_callback(void) {
+#ifdef __ANDROID__
+    extern void kirby_android_frame_sync(void);
+    kirby_android_frame_sync();
+#endif
     static uint64_t s_cb_count = 0;
     int benchmark_measure_callback =
         s_benchmark_breakdown &&
@@ -1325,6 +1329,11 @@ void nes_vblank_callback(void) {
         int s1 = g_nes_config.player_src[0], s2 = g_nes_config.player_src[1];
         uint8_t btn = (uint8_t)((s1 == 1 ? keybinds_read_player(keys, 1) : 0) |
                                 (s1 == 2 ? controller_read_player(1)      : 0));
+#ifdef __ANDROID__
+        extern uint8_t kirby_android_read_buttons(void);
+        btn |= kirby_android_read_buttons();
+        btn |= controller_read_player(1);
+#endif
 
         /* Recording: capture combined input before script override */
         record_tick(g_frame_count, btn, turbo_active());
@@ -2288,7 +2297,17 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 
     if (s_debug) printf("[Debug] OAM debug window enabled\n");
 
+#ifdef __ANDROID__
+    extern int kirby_android_should_quit(void);
+    while (!argv[1] || !argv[1][0] || !load_rom(argv[1])) {
+        if (kirby_android_should_quit()) {
+            return 0;
+        }
+        SDL_Delay(250);
+    }
+#else
     if (!load_rom(argv[1])) exit(1);
+#endif
     startup_timing_mark("rom_loaded");
 
     /* Expose ROM path to game extras (used by verify mode to init FCEUX) */
@@ -2472,10 +2491,14 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         int hidden = test_hidden && test_hidden[0] == '1';
         Uint32 win_flags = SDL_WINDOW_RESIZABLE |
             (hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN);
+#ifdef __ANDROID__
+        win_flags = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_SHOWN | SDL_WINDOW_OPENGL;
+#else
         /* Launcher tri-state: 1 = borderless (desktop resolution, letterboxed by
          * SDL_RenderSetLogicalSize), 2 = exclusive (real display mode change). */
         if (!hidden && g_nes_config.fullscreen == 2) win_flags |= SDL_WINDOW_FULLSCREEN;
         else if (!hidden && g_nes_config.fullscreen == 1) win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+#endif
         int scale = g_nes_config.window_scale < 1 ? 1 : g_nes_config.window_scale;
         s_window = SDL_CreateWindow(window_title,
             SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
@@ -2495,6 +2518,9 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     Uint32 render_flags = SDL_RENDERER_PRESENTVSYNC |
         (g_nes_config.renderer == 1 ? SDL_RENDERER_SOFTWARE : SDL_RENDERER_ACCELERATED);
     s_renderer = SDL_CreateRenderer(s_window, -1, render_flags);
+    if (!s_renderer) {
+        s_renderer = SDL_CreateRenderer(s_window, -1, 0);
+    }
     if (!s_renderer) {
         fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
         exit(1);
@@ -2666,3 +2692,68 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 #endif
     return 0;
 }
+
+/* ---- Runner helper functions exposed for Android Bridge & UI ---- */
+void runner_set_linear_filter(int linear) {
+    g_nes_config.linear_filter = linear ? 1 : 0;
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear ? "linear" : "nearest");
+    if (s_renderer && s_texture) {
+        SDL_DestroyTexture(s_texture);
+        s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                      SDL_TEXTUREACCESS_STREAMING, g_render_width, 240);
+        if (s_texture) {
+            SDL_SetTextureScaleMode(s_texture, linear ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+        }
+    }
+}
+
+void runner_set_aspect_mode(int mode) {
+    nes_video_set_aspect_mode((NesAspectMode)mode);
+    if (mode == NES_ASPECT_FIT && s_renderer) {
+        int out_w = 0, out_h = 0;
+        SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
+        nes_video_on_window_resized(out_w, out_h);
+    }
+}
+
+int runner_get_aspect_mode(void) {
+    return (int)nes_video_aspect_mode();
+}
+
+void runner_pause_audio(int pause_on) {
+    if (s_audio_dev) {
+        SDL_PauseAudioDevice(s_audio_dev, pause_on ? 1 : 0);
+    }
+}
+
+void runner_savestate_slot_path(int slot, char *out, size_t out_len) {
+    savestate_slot_path(slot, out, out_len);
+}
+
+int runner_savestate_save_slot(int slot) {
+    char path[1024];
+    savestate_slot_path(slot, path, sizeof(path));
+    return savestate_save(path);
+}
+
+int runner_savestate_load_slot(int slot) {
+    char path[1024];
+    savestate_slot_path(slot, path, sizeof(path));
+    return savestate_load(path);
+}
+
+void runner_import_srm_and_reset(const char *temp_path) {
+    if (save_ram_import(temp_path) == 0) {
+        runtime_session_reset();
+        runtime_init();
+        game_on_init();
+        if (s_guest_resume_ready) {
+            longjmp(s_guest_resume_jmp, 1);
+        }
+    }
+}
+
+void runner_flush_sram(void) {
+    save_ram_flush();
+}
+

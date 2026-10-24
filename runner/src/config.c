@@ -8,6 +8,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
+#include <SDL.h>
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
@@ -28,6 +29,13 @@ void nesrecomp_exe_dir(char *out, size_t max_len) {
 #elif defined(__APPLE__)
     uint32_t size = (uint32_t)sizeof(exe);
     got = (_NSGetExecutablePath(exe, &size) == 0);
+#elif defined(__ANDROID__)
+    char *pref = SDL_GetPrefPath("KirbyRecomp", "KirbyRecomp");
+    if (pref) {
+        snprintf(out, max_len, "%s", pref);
+        SDL_free(pref);
+        return;
+    }
 #else /* Linux and other Unix */
     /* Inside an AppImage /proc/self/exe is the read-only mount, not where
      * the user's .AppImage + config.ini live; $APPIMAGE is the .AppImage. */
@@ -78,6 +86,16 @@ void config_set_defaults(NesConfig *c) {
         1, 0, 1,
         0, 0,
     };
+#ifdef __ANDROID__
+    d.widescreen = 1;
+    d.no_slowdown = 1;
+    d.overclock_pct = 100;
+    d.wide_actors = 1;
+    d.smooth_sprites = 0;
+    d.linear_filter = 0;
+    d.player_src[0] = 2;
+    d.skip_launcher = 1;
+#endif
     if (c) *c = d;
 }
 
