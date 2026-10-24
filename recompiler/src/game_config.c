@@ -89,6 +89,10 @@ static bool game_config_load_toml(GameConfig *cfg, const char *path) {
         if (df.ok) cfg->deduplicate_functions = df.u.b;
         toml_datum_t ca = toml_bool_in(game, "cycle_accurate");
         if (ca.ok) cfg->cycle_accurate = ca.u.b;
+        toml_datum_t occ = toml_bool_in(game, "opt_coalesce_cycles");
+        if (occ.ok) cfg->opt_coalesce_cycles = occ.u.b;
+        toml_datum_t odf = toml_bool_in(game, "opt_dead_flags");
+        if (odf.ok) cfg->opt_dead_flags = odf.u.b;
         toml_datum_t csf = toml_string_in(game, "cycle_seed_file");
         if (csf.ok) {
             const char *slash = NULL;

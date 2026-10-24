@@ -366,6 +366,8 @@ static void print_usage(void) {
         "  --cycle-accurate       Emit generated/<prefix>_cyc.c (per-CPU-cycle code for\n"
         "                         runner/cyc) instead of the function-level output. Also\n"
         "                         enabled by game.toml [game] cycle_accurate = true.\n"
+        "  --opt-coalesce-cycles  Coalesce instruction boundary cycles before MMIO or block end.\n"
+        "  --opt-dead-flags       Omit dead FLAG_NZ emissions in basic blocks.\n"
         "  --cycle-seed-file <path> Override the cycle seed file from game.toml.\n"
         "  --cycle-capture-file <path> Override the cycle RAM capture file from game.toml\n"
         "                         (the cycle host's --capture-log).\n"
@@ -665,6 +667,8 @@ int main(int argc, char *argv[]) {
     const char *prefix_override = NULL;
     const char *cycle_seed_override = NULL, *cycle_capture_override = NULL;
     bool cycle_accurate = false;
+    bool opt_coalesce_cycles = false;
+    bool opt_dead_flags = false;
     const char *fds_info_path = NULL;
     const char *fds_stream_args[3] = { NULL, NULL, NULL };
     NesFdsProfile fds_profile = NES_FDS_PROFILE_MESEN099;
@@ -697,6 +701,10 @@ int main(int argc, char *argv[]) {
             fds_bios_arg = argv[++i];
         } else if (strcmp(argv[i], "--cycle-accurate") == 0) {
             cycle_accurate = true;
+        } else if (strcmp(argv[i], "--opt-coalesce-cycles") == 0) {
+            opt_coalesce_cycles = true;
+        } else if (strcmp(argv[i], "--opt-dead-flags") == 0) {
+            opt_dead_flags = true;
         } else if (strcmp(argv[i], "--emit-cycle-interpreter") == 0 && i+1 < argc) {
             return cyc_codegen_emit_interpreter(argv[++i]) ? 0 : 1;
         } else if (strcmp(argv[i], "--game") == 0 && i+1 < argc) {
@@ -780,6 +788,8 @@ int main(int argc, char *argv[]) {
         game_config_init_empty(&cfg);
         printf("[NESRecomp] No --game config; using empty dispatch tables\n");
     }
+    if (opt_coalesce_cycles) cfg.opt_coalesce_cycles = true;
+    if (opt_dead_flags) cfg.opt_dead_flags = true;
 
     /* Determine output prefix: --output-prefix wins (lets a multi-variant game
      * regen the same game.toml under distinct prefixes so per-bank split files

@@ -72,6 +72,48 @@ static FunctionIndexKey *g_codegen_function_index = NULL;
 static int g_codegen_function_index_count = 0;
 static int8_t *g_codegen_native_eligibility = NULL;
 static SymbolTable *g_symtab = NULL;
+static const uint16_t *g_codegen_branch_targets = NULL;
+static const int *g_codegen_branch_targets_count = NULL;
+static int g_codegen_accumulated_cycles = 0;
+static uint16_t g_codegen_accumulated_start_pc = 0;
+
+static inline bool is_mmio_addr(uint16_t addr) {
+    return (addr >= 0x2000 && addr <= 0x4017);
+}
+
+static inline bool is_branch_mnemonic(OpMnemonic m) {
+    switch (m) {
+        case MN_BCC: case MN_BCS: case MN_BEQ: case MN_BMI:
+        case MN_BNE: case MN_BPL: case MN_BVC: case MN_BVS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool is_next_insn_overwriting_nz(const NESRom *rom, int bank, uint16_t next_pc) {
+    if (g_codegen_branch_targets && g_codegen_branch_targets_count) {
+        for (int i = 0; i < *g_codegen_branch_targets_count; i++) {
+            if (g_codegen_branch_targets[i] == next_pc) return false;
+        }
+    }
+    uint8_t op = rom_read(rom, bank, next_pc);
+    OpMnemonic mn = g_opcode_table[op].mnemonic;
+    switch (mn) {
+        case MN_LDA:
+        case MN_LDX:
+        case MN_LDY:
+        case MN_TAX:
+        case MN_TAY:
+        case MN_TXA:
+        case MN_TYA:
+        case MN_TSX:
+        case MN_PLA:
+            return true;
+        default:
+            return false;
+    }
+}
 
 static int is_sram_sourced(const GameConfig *cfg, int bank, uint16_t addr);
 static int is_yield_func(uint16_t addr);
@@ -2235,15 +2277,19 @@ static void emit_call_target(FILE *f, const NESRom *rom, uint16_t addr,
 
 /* LDA/LDX/LDY: register loaded from immediate or memory. `reg` is 'A','X','Y'. */
 static void emit_load(FILE *f, char reg, AddrMode am, uint8_t op1, uint8_t op2,
-                      uint16_t pc, uint16_t abs16, const GameConfig *cfg) {
-    if (am == AM_IMM)
-        fprintf(f, "g_cpu.%c = 0x%02X; FLAG_NZ(g_cpu.%c);\n", reg, op1, reg);
-    else if (read_is_hooked(cfg, am, abs16))
-        fprintf(f, "g_cpu.%c = nes_read_hooked(0x%04X, %s); FLAG_NZ(g_cpu.%c);\n",
-                reg, pc, operand_addr_expr(am, op1, op2), reg);
-    else
-        fprintf(f, "g_cpu.%c = nes_read(%s); FLAG_NZ(g_cpu.%c);\n",
-                reg, operand_addr_expr(am, op1, op2), reg);
+                      uint16_t pc, uint16_t abs16, const GameConfig *cfg, bool omit_nz) {
+    if (am == AM_IMM) {
+        if (omit_nz) fprintf(f, "g_cpu.%c = 0x%02X;\n", reg, op1);
+        else fprintf(f, "g_cpu.%c = 0x%02X; FLAG_NZ(g_cpu.%c);\n", reg, op1, reg);
+    } else if (read_is_hooked(cfg, am, abs16)) {
+        if (omit_nz) fprintf(f, "g_cpu.%c = nes_read_hooked(0x%04X, %s);\n", reg, pc, operand_addr_expr(am, op1, op2));
+        else fprintf(f, "g_cpu.%c = nes_read_hooked(0x%04X, %s); FLAG_NZ(g_cpu.%c);\n",
+                     reg, pc, operand_addr_expr(am, op1, op2), reg);
+    } else {
+        if (omit_nz) fprintf(f, "g_cpu.%c = nes_read(%s);\n", reg, operand_addr_expr(am, op1, op2));
+        else fprintf(f, "g_cpu.%c = nes_read(%s); FLAG_NZ(g_cpu.%c);\n",
+                     reg, operand_addr_expr(am, op1, op2), reg);
+    }
 }
 
 /* STA/STX/STY: register stored to memory. */
@@ -2317,14 +2363,31 @@ static int emit_instruction(FILE *f, const NESRom *rom, int bank,
     uint8_t op2 = (e->size > 2) ? rom_read(rom, bank, pc+2) : 0;
     uint16_t abs16 = op1 | ((uint16_t)op2 << 8);
 
-    /* Label for branch targets.
-     * Emit maybe_trigger_vblank(2) at every instruction boundary — on real
-     * 6502, NMI is only sampled between instructions, never mid-instruction.
-     * nes_read/nes_write now only increment the bus-op counter (bus_tick),
-     * so VBlank can only fire here at the instruction boundary. */
+    bool omit_nz = (cfg && cfg->opt_dead_flags)
+        ? is_next_insn_overwriting_nz(rom, bank, (uint16_t)(pc + e->size))
+        : false;
+
     const char *insn_boundary = instruction_boundary_func(rom);
-    fprintf(f, "    /* $%04X: %02X */ %s(0x%04X, %d); ",
-            pc, opcode, insn_boundary, pc, e->cycles);
+    bool is_mmio = (e->addr_mode == AM_ABS || e->addr_mode == AM_ABSX || e->addr_mode == AM_ABSY) &&
+                   is_mmio_addr(abs16);
+    bool is_term = (e->mnemonic == MN_JMP || e->mnemonic == MN_JSR || e->mnemonic == MN_RTS ||
+                    e->mnemonic == MN_RTI || e->mnemonic == MN_BRK || is_branch_mnemonic(e->mnemonic));
+
+    if (cfg && cfg->opt_coalesce_cycles) {
+        if (g_codegen_accumulated_cycles == 0) g_codegen_accumulated_start_pc = pc;
+        g_codegen_accumulated_cycles += e->cycles;
+        if (is_mmio || is_term) {
+            fprintf(f, "    /* $%04X: %02X */ %s(0x%04X, %d); ",
+                    pc, opcode, insn_boundary, g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+            g_codegen_accumulated_cycles = 0;
+        } else {
+            fprintf(f, "    /* $%04X: %02X */ ", pc, opcode);
+        }
+    } else {
+        g_codegen_accumulated_cycles = 0;
+        fprintf(f, "    /* $%04X: %02X */ %s(0x%04X, %d); ",
+                pc, opcode, insn_boundary, pc, e->cycles);
+    }
 
     if (e->mnemonic == MN_ILLEGAL) {
         fprintf(f, "/* ILLEGAL $%02X — skip %d */\n", opcode, e->size);
@@ -2333,26 +2396,44 @@ static int emit_instruction(FILE *f, const NESRom *rom, int bank,
 
     switch (e->mnemonic) {
         /* Load/Store */
-        case MN_LDA: emit_load(f, 'A', e->addr_mode, op1, op2, pc, abs16, cfg); break;
-        case MN_LDX: emit_load(f, 'X', e->addr_mode, op1, op2, pc, abs16, cfg); break;
-        case MN_LDY: emit_load(f, 'Y', e->addr_mode, op1, op2, pc, abs16, cfg); break;
+        case MN_LDA: emit_load(f, 'A', e->addr_mode, op1, op2, pc, abs16, cfg, omit_nz); break;
+        case MN_LDX: emit_load(f, 'X', e->addr_mode, op1, op2, pc, abs16, cfg, omit_nz); break;
+        case MN_LDY: emit_load(f, 'Y', e->addr_mode, op1, op2, pc, abs16, cfg, omit_nz); break;
         case MN_LAX:
-            if (e->addr_mode == AM_IMM)
-                fprintf(f, "g_cpu.A = g_cpu.X = 0x%02X; FLAG_NZ(g_cpu.A);\n", op1);
-            else
-                fprintf(f, "g_cpu.A = g_cpu.X = nes_read(%s); FLAG_NZ(g_cpu.A);\n",
-                        operand_addr_expr(e->addr_mode, op1, op2));
+            if (e->addr_mode == AM_IMM) {
+                if (omit_nz) fprintf(f, "g_cpu.A = g_cpu.X = 0x%02X;\n", op1);
+                else fprintf(f, "g_cpu.A = g_cpu.X = 0x%02X; FLAG_NZ(g_cpu.A);\n", op1);
+            } else {
+                if (omit_nz) fprintf(f, "g_cpu.A = g_cpu.X = nes_read(%s);\n", operand_addr_expr(e->addr_mode, op1, op2));
+                else fprintf(f, "g_cpu.A = g_cpu.X = nes_read(%s); FLAG_NZ(g_cpu.A);\n",
+                             operand_addr_expr(e->addr_mode, op1, op2));
+            }
             break;
         case MN_STA: emit_store(f, 'A', e->addr_mode, op1, op2); break;
         case MN_STX: emit_store(f, 'X', e->addr_mode, op1, op2); break;
         case MN_STY: emit_store(f, 'Y', e->addr_mode, op1, op2); break;
 
         /* Transfers */
-        case MN_TAX: fprintf(f, "g_cpu.X = g_cpu.A; FLAG_NZ(g_cpu.X);\n"); break;
-        case MN_TAY: fprintf(f, "g_cpu.Y = g_cpu.A; FLAG_NZ(g_cpu.Y);\n"); break;
-        case MN_TXA: fprintf(f, "g_cpu.A = g_cpu.X; FLAG_NZ(g_cpu.A);\n"); break;
-        case MN_TYA: fprintf(f, "g_cpu.A = g_cpu.Y; FLAG_NZ(g_cpu.A);\n"); break;
-        case MN_TSX: fprintf(f, "g_cpu.X = g_cpu.S; FLAG_NZ(g_cpu.X);\n"); break;
+        case MN_TAX:
+            if (omit_nz) fprintf(f, "g_cpu.X = g_cpu.A;\n");
+            else fprintf(f, "g_cpu.X = g_cpu.A; FLAG_NZ(g_cpu.X);\n");
+            break;
+        case MN_TAY:
+            if (omit_nz) fprintf(f, "g_cpu.Y = g_cpu.A;\n");
+            else fprintf(f, "g_cpu.Y = g_cpu.A; FLAG_NZ(g_cpu.Y);\n");
+            break;
+        case MN_TXA:
+            if (omit_nz) fprintf(f, "g_cpu.A = g_cpu.X;\n");
+            else fprintf(f, "g_cpu.A = g_cpu.X; FLAG_NZ(g_cpu.A);\n");
+            break;
+        case MN_TYA:
+            if (omit_nz) fprintf(f, "g_cpu.A = g_cpu.Y;\n");
+            else fprintf(f, "g_cpu.A = g_cpu.Y; FLAG_NZ(g_cpu.A);\n");
+            break;
+        case MN_TSX:
+            if (omit_nz) fprintf(f, "g_cpu.X = g_cpu.S;\n");
+            else fprintf(f, "g_cpu.X = g_cpu.S; FLAG_NZ(g_cpu.X);\n");
+            break;
         case MN_TXS:
             fprintf(f, "g_cpu.S = g_cpu.X;\n");
             /* Coroutine scheduler: LDX #$FF; TXS resets the stack.
@@ -3887,6 +3968,30 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
     int branch_targets_count = 0;
     int pending_pha_count = 0; /* net PHAs pushed without matching PLA (for non-adjacent dispatch) */
 
+    for (int vi = 0; vi < valid_count; vi++) {
+        uint16_t va = valid_starts[vi];
+        uint8_t op = rom_read(rom, bank, va);
+        const OpcodeEntry *e_pre = &g_opcode_table[op];
+        if (is_branch_mnemonic(e_pre->mnemonic)) {
+            int8_t off = (int8_t)rom_read(rom, bank, va + 1);
+            uint16_t tgt = va + 2 + off;
+            if (is_valid_label_target(tgt, valid_starts, valid_count, rom, bank)) {
+                bool found = false;
+                for (int b = 0; b < branch_targets_count; b++) {
+                    if (branch_targets[b] == tgt) { found = true; break; }
+                }
+                if (!found && branch_targets_count < 256) {
+                    branch_targets[branch_targets_count++] = tgt;
+                }
+            }
+        }
+    }
+
+    g_codegen_branch_targets = branch_targets;
+    g_codegen_branch_targets_count = &branch_targets_count;
+    g_codegen_accumulated_cycles = 0;
+    g_codegen_accumulated_start_pc = 0;
+
     /* Track addresses emitted as labels in this function, so JMP can use goto
      * for backward jumps within the function body (avoiding mutual tail-call recursion). */
     uint16_t emitted_addrs[MAX_INSNS_PER_FUNC];
@@ -3907,6 +4012,22 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
         if (rom_mapper40(rom) &&
             (cursor >= 0xC000 || (cursor & 0xE000) != (pc & 0xE000)))
             break;
+        if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+            bool is_target = false;
+            for (int b = 0; b < branch_targets_count; b++) {
+                if (branch_targets[b] == cursor) { is_target = true; break; }
+            }
+            if (!is_target) {
+                for (int s = 0; s < secondary_count; s++) {
+                    if (secondary_addrs[s] == cursor) { is_target = true; break; }
+                }
+            }
+            if (is_target) {
+                fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                        g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+                g_codegen_accumulated_cycles = 0;
+            }
+        }
         fprintf(f, "label_%04X:;", cursor);
         emit_sym(f, cursor, bank);
         fprintf(f, "\n");
@@ -3936,6 +4057,11 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
             rom, cursor, instruction_size, &boundary_straddles);
 
         if (boundary_straddles) {
+            if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+                fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                        g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+                g_codegen_accumulated_cycles = 0;
+            }
             fprintf(f,
                     "    /* Mapper 40 instruction fetch crosses an 8KB PRG window. */\n"
                     "    nes_interp_step_tail((uint16_t)(g_code_window_base | 0x%04X), %d); return;\n",
@@ -4006,6 +4132,11 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
             for (int b = 0; b < branch_targets_count; b++)
                 if (branch_targets[b] == cursor) { is_branch_tgt = true; break; }
             if (is_branch_tgt) {
+                if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+                    fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                            g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+                    g_codegen_accumulated_cycles = 0;
+                }
                 fprintf(f, "    /* $%04X: 60 */\n", cursor);
                 if (cfg->push_all_jsr) fprintf(f, "    g_cpu.S += 2; /* pop JSR return address */\n");
                 fprintf(f, "#ifdef RECOMP_STACK_TRACKING\n    recomp_stack_pop();\n#endif\n    return; /* branch-target RTS */\n");
@@ -4034,6 +4165,11 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
         if (boundary_after && e->mnemonic != MN_JMP &&
             e->mnemonic != MN_RTS && e->mnemonic != MN_RTI &&
             e->mnemonic != MN_BRK) {
+            if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+                fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                        g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+                g_codegen_accumulated_cycles = 0;
+            }
             fprintf(f,
                     "    call_by_address_tail((uint16_t)(g_code_window_base + 0x2000), %d); return;\n",
                     bank);
@@ -4050,6 +4186,11 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
                 for (int b = 0; b < branch_targets_count; b++)
                     if (branch_targets[b] == next) { is_branch_tgt = true; break; }
                 if (is_branch_tgt) {
+                    if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+                        fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                                g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+                        g_codegen_accumulated_cycles = 0;
+                    }
                     fprintf(f, "    { g_cpu.S++; uint8_t _lo=g_ram[0x100+g_cpu.S]; g_cpu.S++; uint8_t _hi=g_ram[0x100+g_cpu.S]; call_by_address_tail(((uint16_t)_hi<<8|_lo)+1, -1); }\n");
                     fprintf(f, "    return;\n");
                 }
@@ -4071,6 +4212,11 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
                 for (int _b = 0; _b < branch_targets_count; _b++)
                     if (branch_targets[_b] == _nxt) { _is_bt = true; break; }
                 if (_is_bt) {
+                    if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+                        fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                                g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+                        g_codegen_accumulated_cycles = 0;
+                    }
                     fprintf(f, "    { g_cpu.S++; uint8_t _lo=g_ram[0x100+g_cpu.S]; g_cpu.S++; uint8_t _hi=g_ram[0x100+g_cpu.S]; call_by_address_tail(((uint16_t)_hi<<8|_lo)+1, -1); }\n");
                     fprintf(f, "    return;\n");
                 }
@@ -4096,6 +4242,14 @@ static void emit_function(FILE *f, const NESRom *rom, const FunctionEntry *fe,
 
         cursor += consumed;
     }
+
+    if (cfg && cfg->opt_coalesce_cycles && g_codegen_accumulated_cycles > 0) {
+        fprintf(f, "    %s(0x%04X, %d);\n", instruction_boundary_func(rom),
+                g_codegen_accumulated_start_pc, g_codegen_accumulated_cycles);
+        g_codegen_accumulated_cycles = 0;
+    }
+    g_codegen_branch_targets = NULL;
+    g_codegen_branch_targets_count = NULL;
 
     /* Fallback trampolines: every label referenced by either a "case N: goto"
      * alias dispatch OR an in-body branch must be emitted somewhere in the

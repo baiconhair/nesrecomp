@@ -382,6 +382,8 @@ typedef struct {
     bool             disable_secondary; /* skip secondary entry classification */
     bool             deduplicate_functions; /* exact generated-body sharing, opt-in */
     bool             cycle_accurate; /* emit <prefix>_cyc.c for runner/cyc instead (cyc_codegen.c) */
+    bool             opt_coalesce_cycles; /* coalesces internal cycles before MMIO/block end */
+    bool             opt_dead_flags;      /* omits FLAG_NZ when overwritten in basic block */
     /* [game] cycle_seed_file: instruction addresses observed running on the
      * interpreter (written by the cycle-accurate host's --miss-log), used as
      * extra discovery entry points. Resolved relative to game.toml. */
