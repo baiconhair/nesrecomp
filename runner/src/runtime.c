@@ -39,6 +39,14 @@ __attribute__((weak)) void recomp_audio_record_nmi_off_boundary(void) {}
  * PPUMASK bits, so enabling this compatibility flag must not remap them. */
 uint8_t g_ppumask_translate = 0;
 
+static int s_cached_mapper_type = -1;
+static inline int get_cached_mapper_type(void) {
+    if (__builtin_expect(s_cached_mapper_type < 0, 0)) {
+        s_cached_mapper_type = mapper_get_type();
+    }
+    return s_cached_mapper_type;
+}
+
 /* ---- APU register-write trace ring (always-on, env-gated) -------------------
  * NESRECOMP_APU_TRACE=<path>  ->  capture every $4000-$401F APU register write as
  * (cpu_cycle, addr, val) into a bounded ring, dumped to CSV at exit. Used to diff
@@ -480,6 +488,7 @@ void runtime_init(void) {
     memset(g_ppu_nt,  0, sizeof(g_ppu_nt));
     g_cpu.S = 0xFD;
     g_cpu.I = 1;
+    s_cached_mapper_type = mapper_get_type();
     apu_init();
     ppu_trace_init();
     load_dispatch_miss_policy_from_env();
@@ -997,7 +1006,7 @@ void runtime_call_irq_handler(void) {
 static void maybe_deliver_irq(void) {
     if (g_cpu.I)              return;   /* IRQ masked */
     if (s_in_irq)             return;   /* no re-entry while a handler runs */
-    if (s_vblank_depth != 0 && mapper_get_type() != 40)
+    if (s_vblank_depth != 0 && get_cached_mapper_type() != 40)
         return;                         /* defer during the NMI frame driver */
     if (!apu_irq_asserted() && !mapper_irq_asserted())
         return;                         /* no source asserting the line */
@@ -1022,7 +1031,9 @@ __attribute__((weak)) void game_on_cpu_boundary(uint16_t cpu_pc) {
 void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
     if (s_unclocked_depth) return;
     set_guest_execution_point(cpu_pc, 1);
+#ifdef NESRECOMP_ENABLE_CPU_BOUNDARY_HOOK
     game_on_cpu_boundary(cpu_pc);
+#endif
     if (s_skip_next_boundary_tick && cpu_pc == s_guest_resume_pc) {
         s_skip_next_boundary_tick = 0;
         return;
@@ -1062,7 +1073,7 @@ void nes_instruction_boundary(uint16_t gen_pc, int cycles) {
      * mappers (notably GxROM's 32KB window) already use the real CPU address;
      * folding their $C000-$FFFF half through g_code_window_base corrupts the
      * interrupted continuation recorded at a frame boundary. */
-    int mapper = mapper_get_type();
+    int mapper = get_cached_mapper_type();
     if ((mapper == 4 || mapper == 40) && gen_pc >= 0x8000)
         cpu_pc = (uint16_t)(g_code_window_base | (gen_pc & 0x1FFF));
     nes_cpu_instruction_boundary(cpu_pc, cycles);
@@ -1178,14 +1189,16 @@ void maybe_trigger_vblank(int cycles) {
      * through the stall too; the ~4-cycle window cannot trigger another fetch
      * (the DMC byte period is >> 4), so this does not recurse. */
     int dmc_stall = apu_take_dmc_stall();
-    if (dmc_stall) apu_clock_cycles(dmc_stall);
+    if (__builtin_expect(dmc_stall != 0, 0)) apu_clock_cycles(dmc_stall);
     /* OAM DMA cycle-steal (see $4014 handler): the APU/PPU advance through the
      * ~513 stolen cycles too, so clock the APU through them like the DMC steal. */
     int oam_stall = runtime_take_oam_dma_stall();
-    if (oam_stall) apu_clock_cycles(oam_stall);
+    if (__builtin_expect(oam_stall != 0, 0)) apu_clock_cycles(oam_stall);
     uint32_t total_cycles = ((cycles > 0) ? (uint32_t)cycles : 1)
                           + (uint32_t)dmc_stall + (uint32_t)oam_stall;
-    mapper_clock_cpu((int)total_cycles);
+    if (__builtin_expect(get_cached_mapper_type() == 40, 0)) {
+        mapper_clock_cpu((int)total_cycles);
+    }
     maybe_deliver_irq();
 
     /* Count cycles — always, even during NMI handler execution. Stolen DMC and
@@ -3685,4 +3698,5 @@ void runtime_session_reset(void) {
     s_last_sync_sx=s_last_sync_sy=0;s_last_sync_t=0;s_last_sync_frame=0;
     s_frame_start_sx=s_frame_start_sy=0;s_frame_start_t=0;s_frame_start_frame=0;
     s_irq_scanline_count=0;s_irq_scanline_frame=0;
+    s_cached_mapper_type = mapper_get_type();
 }
