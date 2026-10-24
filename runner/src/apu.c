@@ -62,6 +62,7 @@ typedef struct {
     uint8_t  sweep_shift;
     bool     sweep_reload;
     uint8_t  sweep_div;
+    bool     sweep_mute;
 
     uint16_t timer;       /* 11-bit period register */
     float    timer_acc;   /* fractional CPU-cycle accumulator */
@@ -154,6 +155,28 @@ static bool s_fc_irq_flag; /* frame-counter interrupt flag ($4015 bit 6); set
                             * a $4015 read or by setting the inhibit bit. */
 static int  s_fc_cycle_acc; /* CPU-cycle accumulator for the cycle-driven frame
                              * sequencer (apu_clock_cycles); NMI-independent. */
+static int  s_fc_next_event;
+static void update_fc_next_event(void);
+
+/* Precomputed IEEE-754 APU mixer LUTs */
+static float s_pulse_lut[31];
+static float s_tnd_lut[16][16][128];
+static bool  s_luts_inited = false;
+
+static void init_mixer_luts(void) {
+    s_pulse_lut[0] = 0.0f;
+    for (int psum = 1; psum <= 30; psum++) {
+        s_pulse_lut[psum] = 95.88f / (8128.0f / (float)psum + 100.0f);
+    }
+    for (int tri = 0; tri < 16; tri++) {
+        for (int nse = 0; nse < 16; nse++) {
+            for (int dmc = 0; dmc < 128; dmc++) {
+                float tnd_acc = (float)tri / 8227.0f + (float)nse / 12241.0f + (float)dmc / 22638.0f;
+                s_tnd_lut[tri][nse][dmc] = (tnd_acc != 0.0f) ? (159.79f / (1.0f / tnd_acc + 100.0f)) : 0.0f;
+            }
+        }
+    }
+}
 
 /* Sample-accurate engine (Option B): output ring + per-sample integration state.
  * Declared here (before apu_init) — defined/used by the engine below. */
@@ -200,8 +223,15 @@ static uint64_t s_apu_starve_samples = 0;
 uint64_t apu_get_starve_events(void)  { return s_apu_starve_events; }
 uint64_t apu_get_starve_samples(void) { return s_apu_starve_samples; }
 
+static inline void update_pulse_sweep_mute(Pulse *p) {
+    uint16_t tgt = p->timer;
+    if (!p->sweep_neg) tgt += (p->timer >> p->sweep_shift);
+    p->sweep_mute = (p->timer < 8 || tgt > 0x7FF);
+}
+
 static void refresh_pulse_period(Pulse *p) {
     p->timer_period = (float)((p->timer + 1) * 2);
+    update_pulse_sweep_mute(p);
 }
 
 static void refresh_triangle_period(void) {
@@ -350,11 +380,7 @@ static void dmc_clock(void) {
 
 /* ---- Channel outputs (0-15 each) ---- */
 static uint8_t pulse_out(const Pulse *p) {
-    if (!p->enabled || p->length == 0 || p->timer < 8) return 0;
-    /* Sweep mute: check if target would overflow */
-    uint16_t tgt = p->timer;
-    if (!p->sweep_neg) tgt += (p->timer >> p->sweep_shift);
-    if (tgt > 0x7FF)   return 0;
+    if (!p->enabled || p->length == 0 || p->sweep_mute) return 0;
     if (!DUTY_TABLE[p->duty][p->seq]) return 0;
     return p->const_vol ? p->vol : p->env_vol;
 }
@@ -388,18 +414,8 @@ static float mix_sample_f(ApuChannelLevels *lv) {
         lv->dmc      = l_dmc;
     }
 
-    /* Hardware nonlinear DAC (NESDev "accurate" APU mixer). Root-caused by the
-     * accuracy slice: the APU register-write inputs are bit-identical to the Mesen2
-     * oracle, so the audible difference was entirely the mixer — the prior linear
-     * approximation over-weighted low/mid channels and ran ~14x hot. The two NES
-     * DAC groups (pulse pair; triangle+noise+dmc) each saturate nonlinearly:
-     *   pulse = 95.88 / (8128/(p1+p2) + 100)
-     *   tnd   = 159.79 / (1/(tri/8227 + noise/12241 + dmc/22638) + 100)   */
-    float pulse = 0.0f;
-    unsigned psum = (unsigned)l_p1 + (unsigned)l_p2;
-    if (psum != 0u) pulse = 95.88f / (8128.0f / (float)psum + 100.0f);
-    float tnd_acc = (float)l_tri / 8227.0f + (float)l_nse / 12241.0f + (float)l_dmc / 22638.0f;
-    float tnd = (tnd_acc != 0.0f) ? 159.79f / (1.0f / tnd_acc + 100.0f) : 0.0f;
+    float pulse = s_pulse_lut[l_p1 + l_p2];
+    float tnd   = s_tnd_lut[l_tri][l_nse][l_dmc];
 
     /* (pulse+tnd) spans ~[0,1] with the all-channels-max ceiling at ~1.0, so map
      * full-scale 1:1 to int16 — no extra gain (the prior linear path's 2x is what
@@ -431,6 +447,11 @@ void apu_init(void) {
     s_fc_irq_inh = false;
     s_fc_irq_flag = false;
     s_fc_cycle_acc = 0;
+    update_fc_next_event();
+    if (!s_luts_inited) {
+        init_mixer_luts();
+        s_luts_inited = true;
+    }
     refresh_timer_periods();
     s_timer_periods_ready = 1;
 
@@ -463,6 +484,7 @@ void apu_write(uint16_t addr, uint8_t val) {
         p->sweep_neg    = (val >> 3) & 1;
         p->sweep_shift  =  val & 7;
         p->sweep_reload = true;
+        update_pulse_sweep_mute(p);
         break;
     case 0x4002: case 0x4006:
         p->timer = (p->timer & 0x700) | val;
@@ -557,6 +579,7 @@ void apu_write(uint16_t addr, uint8_t val) {
         /* Writing $4017 resets the frame sequencer phase (after a few cycles on
          * hardware; modelled here as an immediate restart of the cycle clock). */
         s_fc_cycle_acc = 0;
+        update_fc_next_event();
         /* Setting the inhibit bit clears the frame interrupt flag (NESdev). */
         if (s_fc_irq_inh) s_fc_irq_flag = false;
         /* 5-step mode immediately fires a half-frame clock */
@@ -635,25 +658,52 @@ static void apu_step_channels(float dc) {
  * at their exact NTSC CPU-cycle offsets. 4-step: 7457/14913/22371/29829
  * (qf; qf+hf; qf; qf+hf+IRQ), wrap 29830. 5-step: +37281 (qf+hf), wrap 37282, no
  * IRQ. Phase anchored to the last $4017 write (which zeroes s_fc_cycle_acc). */
-static void advance_frame_seq(void) {
-    s_fc_cycle_acc++;
+static void update_fc_next_event(void) {
+    if (!s_fc_mode) {
+        if (s_fc_cycle_acc < 7457) s_fc_next_event = 7457;
+        else if (s_fc_cycle_acc < 14913) s_fc_next_event = 14913;
+        else if (s_fc_cycle_acc < 22371) s_fc_next_event = 22371;
+        else if (s_fc_cycle_acc < 29829) s_fc_next_event = 29829;
+        else if (s_fc_cycle_acc < 29830) s_fc_next_event = 29830;
+        else { s_fc_cycle_acc = 0; s_fc_next_event = 7457; }
+    } else {
+        if (s_fc_cycle_acc < 7457) s_fc_next_event = 7457;
+        else if (s_fc_cycle_acc < 14913) s_fc_next_event = 14913;
+        else if (s_fc_cycle_acc < 22371) s_fc_next_event = 22371;
+        else if (s_fc_cycle_acc < 37281) s_fc_next_event = 37281;
+        else if (s_fc_cycle_acc < 37282) s_fc_next_event = 37282;
+        else { s_fc_cycle_acc = 0; s_fc_next_event = 7457; }
+    }
+}
+
+static void fire_frame_seq_event(void) {
     if (!s_fc_mode) {
         switch (s_fc_cycle_acc) {
-            case 7457:  quarter_frame(); break;
-            case 14913: quarter_frame(); half_frame(); break;
-            case 22371: quarter_frame(); break;
+            case 7457:  quarter_frame(); s_fc_next_event = 14913; break;
+            case 14913: quarter_frame(); half_frame(); s_fc_next_event = 22371; break;
+            case 22371: quarter_frame(); s_fc_next_event = 29829; break;
             case 29829: quarter_frame(); half_frame();
-                        if (!s_fc_irq_inh) s_fc_irq_flag = true; break;
+                        if (!s_fc_irq_inh) s_fc_irq_flag = true;
+                        s_fc_next_event = 29830; break;
+            case 29830: s_fc_cycle_acc = 0; s_fc_next_event = 7457; break;
+            default:    update_fc_next_event(); break;
         }
-        if (s_fc_cycle_acc >= 29830) s_fc_cycle_acc = 0;
     } else {
         switch (s_fc_cycle_acc) {
-            case 7457:  quarter_frame(); break;
-            case 14913: quarter_frame(); half_frame(); break;
-            case 22371: quarter_frame(); break;
-            case 37281: quarter_frame(); half_frame(); break;
+            case 7457:  quarter_frame(); s_fc_next_event = 14913; break;
+            case 14913: quarter_frame(); half_frame(); s_fc_next_event = 22371; break;
+            case 22371: quarter_frame(); s_fc_next_event = 37281; break;
+            case 37281: quarter_frame(); half_frame(); s_fc_next_event = 37282; break;
+            case 37282: s_fc_cycle_acc = 0; s_fc_next_event = 7457; break;
+            default:    update_fc_next_event(); break;
         }
-        if (s_fc_cycle_acc >= 37282) s_fc_cycle_acc = 0;
+    }
+}
+
+static inline void advance_frame_seq(void) {
+    s_fc_cycle_acc++;
+    if (__builtin_expect(s_fc_cycle_acc == s_fc_next_event, 0)) {
+        fire_frame_seq_event();
     }
 }
 
@@ -963,6 +1013,7 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     s_fc_irq_inh = (flags & 2) != 0;
     s_fc_irq_flag = (flags & 4) != 0;
     s_fc_cycle_acc = (int)u32;
+    update_fc_next_event();
     if (!state_get_u32(buf,len,&i,&u32) || i != len) return 0;
     s_dmc_stall = (int)u32;
     refresh_timer_periods();
