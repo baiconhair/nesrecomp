@@ -18,6 +18,8 @@ const uint8_t *mapper_get_fixed_bank(void);
  * executable PRG at $6000-$7FFF; other mappers return 0 below $8000.
  * Safe to call from any context; does not mutate mapper state. */
 uint8_t mapper_peek_prg(uint16_t addr);
+extern const uint8_t *g_mmc3_prg_win[4];
+uint32_t mapper_get_chr_epoch(void);
 
 /*
  * Returns the current nametable mirroring mode:

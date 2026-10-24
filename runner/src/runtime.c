@@ -1528,11 +1528,15 @@ static uint8_t nes_read_inner(uint16_t addr) {
         if (mapper_get_type() == 40) return mapper_peek_prg(addr);
         return g_sram[addr - 0x6000];
     }
-    if (addr >= 0x8000 && addr <= 0xBFFF) {
-        const uint8_t *bank = mapper_get_switchable_bank();
-        return bank ? bank[addr - 0x8000] : 0xFF;
-    }
-    if (addr >= 0xC000) {
+    if (addr >= 0x8000) {
+        if (mapper_get_type() == 4) {
+            const uint8_t *win = g_mmc3_prg_win[(addr >> 13) & 3];
+            return win ? win[addr & 0x1FFF] : 0xFF;
+        }
+        if (addr <= 0xBFFF) {
+            const uint8_t *bank = mapper_get_switchable_bank();
+            return bank ? bank[addr - 0x8000] : 0xFF;
+        }
         const uint8_t *bank = mapper_get_fixed_bank();
         return bank ? bank[addr - 0xC000] : 0xFF;
     }
@@ -1559,11 +1563,15 @@ uint8_t nes_read(uint16_t addr) {
  * sample bytes. Mirrors nes_read's $6000-$FFFF banking but skips bus_tick()
  * and the $2000-$401F I/O regions, which the DMC never reads from. */
 uint8_t apu_dmc_read(uint16_t addr) {
-    if (addr >= 0xC000) {
-        const uint8_t *bank = mapper_get_fixed_bank();
-        return bank ? bank[addr - 0xC000] : 0xFF;
-    }
     if (addr >= 0x8000) {
+        if (mapper_get_type() == 4) {
+            const uint8_t *win = g_mmc3_prg_win[(addr >> 13) & 3];
+            return win ? win[addr & 0x1FFF] : 0xFF;
+        }
+        if (addr >= 0xC000) {
+            const uint8_t *bank = mapper_get_fixed_bank();
+            return bank ? bank[addr - 0xC000] : 0xFF;
+        }
         const uint8_t *bank = mapper_get_switchable_bank();
         return bank ? bank[addr - 0x8000] : 0xFF;
     }

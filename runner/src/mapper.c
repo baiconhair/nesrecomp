@@ -123,9 +123,9 @@ static int     s_mmc3_irq_enabled = 0;   /* $E001 enables, $E000 disables */
 static int     s_mmc3_prg_banks_8k = 0;  /* total 8KB PRG banks */
 
 /* MMC3 uses 8KB PRG granularity mapped into 4 windows.
- * We build contiguous 16KB buffers for the existing API. */
-static uint8_t s_mmc3_prg_low[0x4000];   /* $8000-$BFFF */
-static uint8_t s_mmc3_prg_high[0x4000];  /* $C000-$FFFF */
+ * Direct pointer windows avoid 32KB memcpy per PRG bank switch. */
+const uint8_t *g_mmc3_prg_win[4] = {NULL, NULL, NULL, NULL};
+static uint32_t s_mmc3_chr_epoch = 0;
 
 static void mmc3_apply_prg(void) {
     if (!s_prg_data) return;
@@ -154,10 +154,10 @@ static void mmc3_apply_prg(void) {
         bank_e000 = s_prg_data + (size_t)last * 0x2000;
     }
 
-    memcpy(s_mmc3_prg_low,          bank_8000, 0x2000);
-    memcpy(s_mmc3_prg_low + 0x2000, bank_a000, 0x2000);
-    memcpy(s_mmc3_prg_high,          bank_c000, 0x2000);
-    memcpy(s_mmc3_prg_high + 0x2000, bank_e000, 0x2000);
+    g_mmc3_prg_win[0] = bank_8000;
+    g_mmc3_prg_win[1] = bank_a000;
+    g_mmc3_prg_win[2] = bank_c000;
+    g_mmc3_prg_win[3] = bank_e000;
 
     /* Expose the 16KB bank index for recompiler dispatch.
      * Recompiler uses 16KB banks (0-15); MMC3 R6 is an 8KB index (0-31).
@@ -184,6 +184,62 @@ static void mmc3_apply_prg(void) {
                 r6, r7, prg_mode, (unsigned long long)g_frame_count);
         fflush(s_mapper_trace);
     }
+}
+
+static void mmc3_apply_chr_reg(int reg) {
+    if (!s_chr_rom_data || s_chr_rom_banks == 0 || reg < 0 || reg > 5) return;
+    int chr_a12_inv = (s_mmc3_bank_select >> 7) & 1;
+    int total_1k = s_chr_rom_banks * 8;
+    int dest_offset, size, bank_1k;
+
+    if (chr_a12_inv == 0) {
+        switch (reg) {
+            case 0: dest_offset = 0x0000; size = 0x0800; bank_1k = (s_mmc3_regs[0] & 0xFE) % total_1k; break;
+            case 1: dest_offset = 0x0800; size = 0x0800; bank_1k = (s_mmc3_regs[1] & 0xFE) % total_1k; break;
+            case 2: dest_offset = 0x1000; size = 0x0400; bank_1k = s_mmc3_regs[2] % total_1k; break;
+            case 3: dest_offset = 0x1400; size = 0x0400; bank_1k = s_mmc3_regs[3] % total_1k; break;
+            case 4: dest_offset = 0x1800; size = 0x0400; bank_1k = s_mmc3_regs[4] % total_1k; break;
+            case 5: dest_offset = 0x1C00; size = 0x0400; bank_1k = s_mmc3_regs[5] % total_1k; break;
+            default: return;
+        }
+    } else {
+        switch (reg) {
+            case 0: dest_offset = 0x1000; size = 0x0800; bank_1k = (s_mmc3_regs[0] & 0xFE) % total_1k; break;
+            case 1: dest_offset = 0x1800; size = 0x0800; bank_1k = (s_mmc3_regs[1] & 0xFE) % total_1k; break;
+            case 2: dest_offset = 0x0000; size = 0x0400; bank_1k = s_mmc3_regs[2] % total_1k; break;
+            case 3: dest_offset = 0x0400; size = 0x0400; bank_1k = s_mmc3_regs[3] % total_1k; break;
+            case 4: dest_offset = 0x0800; size = 0x0400; bank_1k = s_mmc3_regs[4] % total_1k; break;
+            case 5: dest_offset = 0x0C00; size = 0x0400; bank_1k = s_mmc3_regs[5] % total_1k; break;
+            default: return;
+        }
+    }
+
+    memcpy(g_chr_ram + dest_offset, s_chr_rom_data + (size_t)bank_1k * 0x0400, size);
+    s_mmc3_chr_epoch++;
+
+#if NESRECOMP_TRACE
+    ChrTraceEntry *e = &s_chr_trace[s_chr_trace_idx];
+    e->frame = g_frame_count;
+    for (int i = 0; i < 6; i++)
+        e->regs[i] = s_mmc3_regs[i];
+    e->bank_select = s_mmc3_bank_select;
+    e->caller = g_last_recomp_func;
+    s_chr_trace_idx = (s_chr_trace_idx + 1) % CHR_TRACE_SIZE;
+    if (s_chr_trace_count < CHR_TRACE_SIZE) s_chr_trace_count++;
+#endif
+    if (s_mapper_trace) {
+        fprintf(s_mapper_trace,
+                "MMC3_CHR,sel=%02X,R0=%d,R1=%d,R2=%d,R3=%d,R4=%d,R5=%d,F=%llu,caller=%s\n",
+                s_mmc3_bank_select,
+                s_mmc3_regs[0], s_mmc3_regs[1], s_mmc3_regs[2],
+                s_mmc3_regs[3], s_mmc3_regs[4], s_mmc3_regs[5],
+                (unsigned long long)g_frame_count,
+                g_last_recomp_func ? g_last_recomp_func : "?");
+        fflush(s_mapper_trace);
+    }
+
+    if (s_chr_callback)
+        s_chr_callback(g_chr_ram, 0x2000, s_chr_callback_ctx);
 }
 
 static void mmc3_apply_chr(void) {
@@ -219,6 +275,8 @@ static void mmc3_apply_chr(void) {
         memcpy(g_chr_ram + 0x1000, s_chr_rom_data + (size_t)r0 * 0x0400, 0x0800);
         memcpy(g_chr_ram + 0x1800, s_chr_rom_data + (size_t)r1 * 0x0400, 0x0800);
     }
+
+    s_mmc3_chr_epoch++;
 
 #if NESRECOMP_TRACE
     /* Record CHR bank change in trace ring buffer */
@@ -412,9 +470,10 @@ void mapper_write(uint16_t addr, uint8_t val) {
                 if (addr & 1) {
                     /* $8001: Bank data — write to selected register */
                     int reg = s_mmc3_bank_select & 0x07;
+                    if (s_mmc3_regs[reg] == val) return;
                     s_mmc3_regs[reg] = val;
                     if (reg <= 5)
-                        mmc3_apply_chr();
+                        mmc3_apply_chr_reg(reg);
                     else
                         mmc3_apply_prg();
                 } else {
@@ -556,8 +615,8 @@ const uint8_t *mapper_get_switchable_bank(void) {
             /* NROM: $8000-$BFFF = first 16KB of PRG (bank 0) */
             return s_prg_data;
         case 4:
-            /* MMC3: pre-built 16KB buffer from 2x 8KB banks */
-            return s_mmc3_prg_low;
+            /* MMC3: window 0 ($8000-$9FFF) */
+            return g_mmc3_prg_win[0];
         case 40:
             /* Fixed physical banks 4/5 form the contiguous $8000-$BFFF pair. */
             return s_prg_data + (size_t)(4 % (s_prg_banks * 2)) * 0x2000;
@@ -573,8 +632,8 @@ const uint8_t *mapper_get_fixed_bank(void) {
     if (!s_prg_data) return NULL;
     switch (s_mapper_type) {
         case 4:
-            /* MMC3: pre-built 16KB buffer from 2x 8KB banks */
-            return s_mmc3_prg_high;
+            /* MMC3: window 2 ($C000-$DFFF) */
+            return g_mmc3_prg_win[2];
         case 40:
             return s_mapper40_prg_high;
         case 66:
@@ -591,6 +650,11 @@ int mapper_get_mirroring(void) {
 }
 
 uint8_t mapper_peek_prg(uint16_t addr) {
+    if (s_mapper_type == 4) {
+        if (!s_prg_data || addr < 0x8000) return 0;
+        const uint8_t *win = g_mmc3_prg_win[(addr >> 13) & 3];
+        return win ? win[addr & 0x1FFF] : 0;
+    }
     if (s_mapper_type == 40) {
         if (!s_prg_data || addr < 0x6000) return 0;
         int bank8;
@@ -609,6 +673,10 @@ uint8_t mapper_peek_prg(uint16_t addr) {
         : mapper_get_fixed_bank();
     if (!bank) return 0;
     return bank[addr & 0x3FFF];
+}
+
+uint32_t mapper_get_chr_epoch(void) {
+    return s_mmc3_chr_epoch;
 }
 
 int mapper_get_type(void) {
