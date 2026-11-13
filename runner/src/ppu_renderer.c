@@ -1326,6 +1326,10 @@ const uint8_t *ppu_renderer_get_pre_irq_chr(void) {
 void ppu_render_frame(uint32_t *framebuf) {
     if (!ppu_renderer_custom_render_active()) {
         render_frame_native(framebuf, g_render_width);
+        if (s_custom_render_fn) {
+            s_custom_render_fn(framebuf, g_render_width, 240, 0,
+                               framebuf, s_custom_render_user);
+        }
         return;
     }
 
