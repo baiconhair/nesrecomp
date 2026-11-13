@@ -49,6 +49,7 @@ typedef struct {
     int smooth_sprites;              /* 0 off, 1 on; default 1 */
     int wide_actors;                 /* 0 off, 1 on; default 0 */
     int reflections;                 /* 0 off, 1 on; default 1 */
+    int clean_scrolling;             /* 0 off, 1 on; default 1 */
     int jump_buffer_frames;          /* 0 off, 1..15 frames; default 0 */
     int coyote_time_frames;          /* 0 off, 1..15 frames; default 0 */
 } NesConfig;
