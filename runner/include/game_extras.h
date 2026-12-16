@@ -94,3 +94,10 @@ int game_handle_debug_cmd(const char *cmd, int id, const char *json);
 
 /* Called at each CPU instruction boundary */
 void game_on_cpu_boundary(uint16_t cpu_pc);
+
+/* Gated interpreter PC hook (zero overhead in native compiled code,
+ * single unlikely branch in interp_run_ex when disabled).
+ * Return 1 if *ipc_inout was redirected and the interpreter should
+ * continue from the new PC without executing the original instruction. */
+extern int g_game_interp_pc_hook_enabled;
+int game_on_interp_pc(uint16_t *ipc_inout);

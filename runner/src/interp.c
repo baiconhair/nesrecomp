@@ -30,6 +30,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+__attribute__((weak)) int g_game_interp_pc_hook_enabled = 0;
+__attribute__((weak)) int game_on_interp_pc(uint16_t *ipc_inout) {
+    (void)ipc_inout;
+    return 0;
+}
+
 /* ---- Tunables ---- */
 #define INTERP_STEP_CAP   2000000   /* per-call cap; explicit resume renews on frames */
 #define INTERP_MAX_DEPTH  64        /* nested interp_run guard (native callee misses) */
@@ -318,6 +324,10 @@ static NesInterpExit interp_run_ex(uint16_t entry, int stop_on_stack_lift,
             interp_note_decline(entry, ipc, "interpreter watchdog");
             result = make_exit(NES_INTERP_EXIT_DECLINED, entry, ipc, entry_s);
             break;
+        }
+
+        if (__builtin_expect(g_game_interp_pc_hook_enabled, 0)) {
+            if (game_on_interp_pc(&ipc)) continue;
         }
 
         uint8_t opcode = interp_fetch(ipc);
