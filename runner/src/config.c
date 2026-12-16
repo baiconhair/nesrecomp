@@ -21,6 +21,17 @@
 #endif
 
 void nesrecomp_exe_dir(char *out, size_t max_len) {
+    /* RecompLauncher sets RECOMPLAUNCHER_DATA to the persistent per-game data
+     * folder ({data}). When set, it takes precedence over $APPIMAGE and the
+     * executable path so config.ini, saves, savestates, and logs stay in {data}. */
+    const char *rl_data = getenv("RECOMPLAUNCHER_DATA");
+    if (rl_data && rl_data[0]) {
+        size_t len = strlen(rl_data);
+        int has_sep = (rl_data[len - 1] == '/' || rl_data[len - 1] == '\\');
+        snprintf(out, max_len, has_sep ? "%s" : "%s/", rl_data);
+        return;
+    }
+
     char exe[1024];
     int got = 0;
 #if defined(_WIN32)

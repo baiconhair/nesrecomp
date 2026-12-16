@@ -452,7 +452,8 @@ reopen_recomp_launcher:
     {
         int have_positional = (argc >= 2 && argv[1][0] != '-');
         int force_launcher  = (argc >= 2 && strcmp(argv[1], "--launcher") == 0);
-        int no_gui_env      = getenv("NESRECOMP_NO_LAUNCHER") != NULL;
+        int no_gui_env      = getenv("NESRECOMP_NO_LAUNCHER") != NULL ||
+                              getenv("RECOMPLAUNCHER") != NULL;
         int want_gui = !no_gui_env && (returning_to_lobby || !have_positional) &&
                        (!g_nes_config.skip_launcher || force_launcher);
         if (want_gui) {
