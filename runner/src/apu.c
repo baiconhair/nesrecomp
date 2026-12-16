@@ -12,6 +12,7 @@
 #include "apu.h"
 #include "apu_shadow.h"
 #include "recomp_audio_debug.h"
+#include <math.h>
 #include <string.h>
 #include <stdbool.h>
 
@@ -183,13 +184,23 @@ static void init_mixer_luts(void) {
 #define APU_RING_SIZE 8192               /* power of two; ~185 ms at 44.1 kHz */
 #define CYC_PER_SAMPLE ((float)CPU_FREQ / (float)SAMPLE_RATE)
 static int16_t s_ring[APU_RING_SIZE];
+static int16_t s_ring_l[APU_RING_SIZE];
+static int16_t s_ring_r[APU_RING_SIZE];
 static int     s_ring_head;              /* write index */
 static int     s_ring_tail;              /* read index  */
 static float   s_out_acc;                /* fractional CPU cycles toward next sample */
 static float   s_mix_acc;                /* running sum of the mix over this window  */
+static float   s_mix_acc_l;              /* stereo left mix sum */
+static float   s_mix_acc_r;              /* stereo right mix sum */
 static int     s_mix_n;
 static ApuChannelLevels s_lv_last;
 static int     s_shadow_cached = -1;
+
+/* Host-only per-channel stereo panning state (excluded from co-sim state blob). */
+static float   s_pan[5]        = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+static float   s_pan_gain_l[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+static float   s_pan_gain_r[5] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+static bool    s_pan_active    = false;
 
 /* ---- T0 per-channel debug taps (recomp_audio_debug five-tap model) ----
  * Side rings written in lockstep with s_ring at the same head slot, drained by
@@ -216,16 +227,18 @@ static const float s_hpf_a2 = 0.9392334f;
 static float s_hpf_x1 = 0.0f;
 static float s_hpf_y1 = 0.0f;
 static float s_hpf_y2 = 0.0f;
+static float s_hpf_x1_l = 0.0f, s_hpf_y1_l = 0.0f, s_hpf_y2_l = 0.0f;
+static float s_hpf_x1_r = 0.0f, s_hpf_y1_r = 0.0f, s_hpf_y2_r = 0.0f;
 
 static bool s_output_active = false;
 void apu_set_output_active(bool active) {
     if (active && !s_output_active) {
         s_out_acc = 0.0f;
-        s_mix_acc = 0.0f;
+        s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f;
         s_mix_n = 0;
-        s_hpf_x1 = 0.0f;
-        s_hpf_y1 = 0.0f;
-        s_hpf_y2 = 0.0f;
+        s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
+        s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = 0.0f;
+        s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = 0.0f;
     }
     s_output_active = active;
 }
@@ -445,6 +458,61 @@ static float mix_sample_f(ApuChannelLevels *lv) {
     return (pulse + tnd) * 32767.0f;
 }
 
+static float mix_stereo_sample_f(ApuChannelLevels *lv, float *out_l, float *out_r) {
+    uint8_t l_p1  = pulse_out(&s_p1);
+    uint8_t l_p2  = pulse_out(&s_p2);
+    uint8_t l_tri = triangle_out(&s_tri);
+    uint8_t l_nse = noise_out(&s_noise);
+    uint8_t l_dmc = s_dmc.output;
+    if (lv) {
+        lv->pulse1   = l_p1;
+        lv->pulse2   = l_p2;
+        lv->triangle = l_tri;
+        lv->noise    = l_nse;
+        lv->dmc      = l_dmc;
+    }
+
+    float pulse = s_pulse_lut[l_p1 + l_p2];
+    float tnd   = s_tnd_lut[l_tri][l_nse][l_dmc];
+    float ch[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+
+    if (l_p1 + l_p2 > 0) {
+        if (l_p2 == 0) {
+            ch[0] = pulse;
+        } else if (l_p1 == 0) {
+            ch[1] = pulse;
+        } else {
+            float w1 = s_pulse_lut[l_p1];
+            float w2 = s_pulse_lut[l_p2];
+            float inv = pulse / (w1 + w2);
+            ch[0] = w1 * inv;
+            ch[1] = w2 * inv;
+        }
+    }
+
+    if (l_tri != 0 || l_nse != 0 || l_dmc != 0) {
+        float wt = s_tnd_lut[l_tri][0][0];
+        float wn = s_tnd_lut[0][l_nse][0];
+        float wd = s_tnd_lut[0][0][l_dmc];
+        float wsum = wt + wn + wd;
+        if (wsum > 0.0f) {
+            float inv = tnd / wsum;
+            ch[2] = wt * inv;
+            ch[3] = wn * inv;
+            ch[4] = wd * inv;
+        }
+    }
+
+    float l = 0.0f, r = 0.0f;
+    for (int k = 0; k < 5; k++) {
+        l += ch[k] * s_pan_gain_l[k];
+        r += ch[k] * s_pan_gain_r[k];
+    }
+    *out_l = l * 32767.0f;
+    *out_r = r * 32767.0f;
+    return (pulse + tnd) * 32767.0f;
+}
+
 static int16_t mix_sample(ApuChannelLevels *lv) {
     float out = mix_sample_f(lv);
     if (out >  32767.0f) out =  32767.0f;
@@ -479,15 +547,52 @@ void apu_init(void) {
 
     /* sample-accurate engine state (ring + integration accumulators) */
     s_ring_head = s_ring_tail = 0;
-    s_out_acc = 0.0f; s_mix_acc = 0.0f; s_mix_n = 0; s_shadow_cached = -1;
+    s_out_acc = 0.0f; s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f; s_mix_n = 0;
+    s_shadow_cached = -1;
     s_t0_cached = -1;
     memset(s_t0_acc, 0, sizeof(s_t0_acc));
-    s_hpf_x1 = 0.0f; s_hpf_y1 = 0.0f; s_hpf_y2 = 0.0f;
+    s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
+    s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = 0.0f;
+    s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = 0.0f;
+    apu_reset_channel_pans();
     s_apu_starve_events = 0; s_apu_starve_samples = 0;
     s_output_active = false;
 
     /* Arm the (default-OFF) verified-enhancement audio shadow. */
     apu_shadow_init();
+}
+
+void apu_set_channel_pan(int ch, float pan) {
+    if (ch < 0 || ch >= 5) return;
+    if (pan < -1.0f) pan = -1.0f;
+    if (pan >  1.0f) pan =  1.0f;
+    if (fabsf(pan) < 1e-5f) {
+        s_pan[ch]        = 0.0f;
+        s_pan_gain_l[ch] = 1.0f;
+        s_pan_gain_r[ch] = 1.0f;
+    } else {
+        /* Constant-power panning law normalized so center (pan=0) has gain 1.0 */
+        const float SQRT2   = 1.41421356237309504880f;
+        const float QUARTER = 0.78539816339744830962f; /* pi/4 */
+        float angle = (pan + 1.0f) * QUARTER;
+        s_pan[ch]        = pan;
+        s_pan_gain_l[ch] = SQRT2 * cosf(angle);
+        s_pan_gain_r[ch] = SQRT2 * sinf(angle);
+    }
+    bool any = false;
+    for (int i = 0; i < 5; i++) {
+        if (s_pan[i] != 0.0f) { any = true; break; }
+    }
+    s_pan_active = any;
+}
+
+void apu_reset_channel_pans(void) {
+    for (int i = 0; i < 5; i++) {
+        s_pan[i]        = 0.0f;
+        s_pan_gain_l[i] = 1.0f;
+        s_pan_gain_r[i] = 1.0f;
+    }
+    s_pan_active = false;
 }
 
 void apu_write(uint16_t addr, uint8_t val) {
@@ -644,13 +749,26 @@ uint8_t apu_read_status(void) {
 static uint64_t s_apu_samples_pushed = 0;
 uint64_t apu_get_samples_pushed(void) { return s_apu_samples_pushed; }
 
-static void ring_push(int16_t s) {
+static void ring_push_stereo(int16_t s_m, int16_t s_l, int16_t s_r) {
     s_apu_samples_pushed++;
     int nh = (s_ring_head + 1) & (APU_RING_SIZE - 1);
     if (nh == s_ring_tail)               /* full: drop oldest (smoke/turbo never drain) */
         s_ring_tail = (s_ring_tail + 1) & (APU_RING_SIZE - 1);
-    s_ring[s_ring_head] = s;
+    s_ring[s_ring_head]   = s_m;
+    s_ring_l[s_ring_head] = s_l;
+    s_ring_r[s_ring_head] = s_r;
     s_ring_head = nh;
+}
+
+static inline float apply_hpf_clamp(float x, float *x1, float *y1, float *y2) {
+    float oy1 = s_hpf_a1 * (*y1 + x - *x1);
+    float oy2 = s_hpf_a2 * (*y2 + oy1 - *y1);
+    *x1 = x;
+    *y1 = oy1;
+    *y2 = oy2;
+    if (oy2 >  32767.0f) oy2 =  32767.0f;
+    if (oy2 < -32767.0f) oy2 = -32767.0f;
+    return oy2;
 }
 
 /* Advance all five channel timers by `dc` CPU cycles (the same stepping the old
@@ -756,15 +874,22 @@ void apu_clock_cycles(int cpu_cycles) {
                 apu_step_channels((float)s_fast_cycles);
                 s_fast_cycles = 0;
             }
-            float sample = mix_sample_f(NULL);
-            float y1 = s_hpf_a1 * (s_hpf_y1 + sample - s_hpf_x1);
-            float y2 = s_hpf_a2 * (s_hpf_y2 + y1 - s_hpf_y1);
-            s_hpf_x1 = sample;
-            s_hpf_y1 = y1;
-            s_hpf_y2 = y2;
-            if (y2 >  32767.0f) y2 =  32767.0f;
-            if (y2 < -32767.0f) y2 = -32767.0f;
-            ring_push((int16_t)y2);
+            if (!s_pan_active) {
+                float sample = mix_sample_f(NULL);
+                float y2 = apply_hpf_clamp(sample, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2);
+                s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
+                s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
+                s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
+                int16_t m = (int16_t)y2;
+                ring_push_stereo(m, m, m);
+            } else {
+                float sl = 0.0f, sr = 0.0f;
+                float sample = mix_stereo_sample_f(NULL, &sl, &sr);
+                float ym = apply_hpf_clamp(sample, &s_hpf_x1,   &s_hpf_y1,   &s_hpf_y2);
+                float yl = apply_hpf_clamp(sl,     &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l);
+                float yr = apply_hpf_clamp(sr,     &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r);
+                ring_push_stereo((int16_t)ym, (int16_t)yl, (int16_t)yr);
+            }
         }
         if (s_fast_cycles > 0) {
             apu_step_channels((float)s_fast_cycles);
@@ -775,7 +900,18 @@ void apu_clock_cycles(int cpu_cycles) {
     for (int c = 0; c < cpu_cycles; c++) {
         advance_frame_seq();
         apu_step_channels(1.0f);
-        s_mix_acc += mix_sample_f((s_shadow_cached || s_t0_cached) ? &s_lv_last : NULL);
+        ApuChannelLevels *lv_ptr = (s_shadow_cached || s_t0_cached) ? &s_lv_last : NULL;
+        if (!s_pan_active) {
+            float m = mix_sample_f(lv_ptr);
+            s_mix_acc   += m;
+            s_mix_acc_l += m;
+            s_mix_acc_r += m;
+        } else {
+            float sl = 0.0f, sr = 0.0f;
+            s_mix_acc   += mix_stereo_sample_f(lv_ptr, &sl, &sr);
+            s_mix_acc_l += sl;
+            s_mix_acc_r += sr;
+        }
         if (s_t0_cached) {
             s_t0_acc[0] += (float)s_lv_last.pulse1;
             s_t0_acc[1] += (float)s_lv_last.pulse2;
@@ -792,15 +928,25 @@ void apu_clock_cycles(int cpu_cycles) {
             if (avg < -32767.0f) avg = -32767.0f;
 
             /* Authentic NES hardware high-pass filter chain: cascade of 90 Hz and 440 Hz HPFs */
-            float y1 = s_hpf_a1 * (s_hpf_y1 + avg - s_hpf_x1);
-            float y2 = s_hpf_a2 * (s_hpf_y2 + y1 - s_hpf_y1);
-            s_hpf_x1 = avg;
-            s_hpf_y1 = y1;
-            s_hpf_y2 = y2;
-
-            if (y2 >  32767.0f) y2 =  32767.0f;
-            if (y2 < -32767.0f) y2 = -32767.0f;
+            float y2 = apply_hpf_clamp(avg, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2);
             int16_t canon = (int16_t)y2;
+
+            int16_t out_l = canon, out_r = canon;
+            if (!s_pan_active) {
+                s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
+                s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
+                s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
+            } else {
+                float avg_l = (s_mix_n > 0) ? s_mix_acc_l / (float)s_mix_n : 0.0f;
+                float avg_r = (s_mix_n > 0) ? s_mix_acc_r / (float)s_mix_n : 0.0f;
+                if (avg_l >  32767.0f) avg_l =  32767.0f;
+                if (avg_l < -32767.0f) avg_l = -32767.0f;
+                if (avg_r >  32767.0f) avg_r =  32767.0f;
+                if (avg_r < -32767.0f) avg_r = -32767.0f;
+                out_l = (int16_t)apply_hpf_clamp(avg_l, &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l);
+                out_r = (int16_t)apply_hpf_clamp(avg_r, &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r);
+            }
+
             if (s_t0_cached) {
                 /* Same averaging window as the canon mix; write the side rings
                  * at the slot ring_push is about to fill so the streams stay
@@ -814,8 +960,20 @@ void apu_clock_cycles(int cpu_cycles) {
                 s_t0_ring[4][h] = (int16_t)(s_t0_acc[4] * inv * 258.0f);
                 memset(s_t0_acc, 0, sizeof(s_t0_acc));
             }
-            ring_push(s_shadow_cached ? apu_shadow_sample(canon, &s_lv_last) : canon);
-            s_mix_acc = 0.0f; s_mix_n = 0;
+            if (s_shadow_cached) {
+                int16_t sh = apu_shadow_sample(canon, &s_lv_last);
+                int32_t diff = (int32_t)sh - (int32_t)canon;
+                int32_t sl = (int32_t)out_l + diff;
+                int32_t sr = (int32_t)out_r + diff;
+                if (sl >  32767) sl =  32767;
+                if (sl < -32767) sl = -32767;
+                if (sr >  32767) sr =  32767;
+                if (sr < -32767) sr = -32767;
+                ring_push_stereo(sh, (int16_t)sl, (int16_t)sr);
+            } else {
+                ring_push_stereo(canon, out_l, out_r);
+            }
+            s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f; s_mix_n = 0;
         }
     }
 }
@@ -863,6 +1021,42 @@ void apu_generate(int16_t *buf, int n_samples) {
             starved_count++;
         }
         buf[i] = last;
+        if (cap && i < APU_T0_FRAME_MAX)
+            for (int k = 0; k < APU_T0_CHANNELS; k++)
+                s_t0_frame[k][i] = lastc[k];
+    }
+    if (starved_in_call) {
+        recomp_audio_debug_eventf("apu_starve", "starved_samples=%d total_events=%llu total_samples=%llu",
+                                  starved_count,
+                                  (unsigned long long)s_apu_starve_events,
+                                  (unsigned long long)s_apu_starve_samples);
+    }
+}
+
+void apu_generate_stereo(int16_t *buf_lr, int n_frames) {
+    int16_t last_l = 0, last_r = 0;
+    int16_t lastc[APU_T0_CHANNELS] = {0, 0, 0, 0, 0};
+    int cap = (s_t0_cached == 1);
+    bool starved_in_call = false;
+    int starved_count = 0;
+    for (int i = 0; i < n_frames; i++) {
+        if (s_ring_tail != s_ring_head) {
+            last_l = s_ring_l[s_ring_tail];
+            last_r = s_ring_r[s_ring_tail];
+            if (cap)
+                for (int k = 0; k < APU_T0_CHANNELS; k++)
+                    lastc[k] = s_t0_ring[k][s_ring_tail];
+            s_ring_tail = (s_ring_tail + 1) & (APU_RING_SIZE - 1);
+        } else {
+            if (!starved_in_call) {
+                s_apu_starve_events++;
+                starved_in_call = true;
+            }
+            s_apu_starve_samples++;
+            starved_count++;
+        }
+        buf_lr[i * 2 + 0] = last_l;
+        buf_lr[i * 2 + 1] = last_r;
         if (cap && i < APU_T0_FRAME_MAX)
             for (int k = 0; k < APU_T0_CHANNELS; k++)
                 s_t0_frame[k][i] = lastc[k];
@@ -1080,9 +1274,11 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     /* Host delivery state is deliberately not serialized. Discard queued audio
      * from the abandoned timeline and begin a fresh integration window. */
     s_ring_head = s_ring_tail = 0;
-    s_out_acc = s_mix_acc = 0.0f;
+    s_out_acc = s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f;
     s_mix_n = 0;
     memset(&s_lv_last, 0, sizeof(s_lv_last));
     s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
+    s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = 0.0f;
+    s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = 0.0f;
     return 1;
 }

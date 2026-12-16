@@ -14,6 +14,7 @@
 #include <string.h>
 
 static NesAspectMode s_mode = NES_ASPECT_STOCK;
+static NesZoomMode   s_zoom = NES_ZOOM_100;
 static int s_window_ready = 0;
 static int s_pending = 0;
 static int s_pending_left = 0, s_pending_right = 0;
@@ -23,17 +24,47 @@ static int s_last_out_w = 0, s_last_out_h = 0;
  * (runner/cyc/cyc_video.c); this file keeps only the function-level runner's
  * request/apply state. */
 typedef char nes_video_one_width_limit[NES_MAX_RENDER_WIDTH == NES_VIDEO_MAX_WIDTH ? 1 : -1];
-typedef char nes_video_one_mode_list[(NES_ASPECT_STOCK == NES_VIDEO_STOCK && NES_ASPECT_16_9 == NES_VIDEO_16_9 &&
-                                      NES_ASPECT_21_9 == NES_VIDEO_21_9 && NES_ASPECT_32_9 == NES_VIDEO_32_9 &&
-                                      NES_ASPECT_FIT == NES_VIDEO_FIT && NES_ASPECT_COUNT == NES_VIDEO_MODE_COUNT)
+typedef char nes_video_one_mode_list[((int)NES_ASPECT_STOCK == (int)NES_VIDEO_STOCK && (int)NES_ASPECT_16_9 == (int)NES_VIDEO_16_9 &&
+                                      (int)NES_ASPECT_21_9 == (int)NES_VIDEO_21_9 && (int)NES_ASPECT_32_9 == (int)NES_VIDEO_32_9 &&
+                                      (int)NES_ASPECT_FIT == (int)NES_VIDEO_FIT && (int)NES_ASPECT_COUNT == (int)NES_VIDEO_MODE_COUNT)
                                      ? 1 : -1];
 
 static int clamp_even_width(int w) { return nes_video_geometry_clamp_width(w); }
 
-int nes_video_width_for_aspect(double aspect) { return nes_video_geometry_width_for_aspect(aspect); }
+int nes_video_visible_height(void) {
+    if (s_mode == NES_ASPECT_STOCK || s_zoom == NES_ZOOM_100) return 240;
+    if (s_zoom == NES_ZOOM_115) return 208;
+    if (s_zoom == NES_ZOOM_125) return 192;
+    return 240;
+}
+
+int nes_video_width_for_aspect(double aspect) {
+    if (!(aspect > 0.0)) return 256;
+    int vis_h = nes_video_visible_height();
+    int w = 2 * (int)floor(((double)vis_h * aspect) / 2.0 + 0.5);
+    return clamp_even_width(w);
+}
 
 int nes_video_width_for(NesAspectMode mode, int out_w, int out_h) {
-    return nes_video_geometry_width_for((int)mode, out_w, out_h);
+    if (mode == NES_ASPECT_STOCK) return 256;
+    double aspect;
+    switch (mode) {
+    case NES_ASPECT_16_9: aspect = 16.0 / 9.0; break;
+    case NES_ASPECT_21_9: aspect = 21.0 / 9.0; break;
+    case NES_ASPECT_32_9: aspect = 32.0 / 9.0; break;
+    case NES_ASPECT_FIT:
+        if (out_w > 0 && out_h > 0) {
+            aspect = (double)out_w / (double)out_h;
+            if (aspect < NES_STOCK_ASPECT) aspect = NES_STOCK_ASPECT;
+            if (aspect > 32.0 / 9.0) aspect = 32.0 / 9.0;
+        } else {
+            aspect = NES_STOCK_ASPECT;
+        }
+        break;
+    default:
+        return 256;
+    }
+    return nes_video_width_for_aspect(aspect);
 }
 
 const char *nes_video_aspect_name(NesAspectMode mode) { return nes_video_geometry_name((int)mode); }
@@ -83,6 +114,14 @@ void nes_video_set_aspect_mode(NesAspectMode mode) {
 }
 
 NesAspectMode nes_video_aspect_mode(void) { return s_mode; }
+
+void nes_video_set_zoom_mode(NesZoomMode zoom) {
+    if (zoom < 0 || zoom >= NES_ZOOM_COUNT) return;
+    s_zoom = zoom;
+    nes_video_request_width(nes_video_width_for(s_mode, s_last_out_w, s_last_out_h));
+}
+
+NesZoomMode nes_video_zoom_mode(void) { return s_zoom; }
 
 void nes_video_on_window_resized(int out_w, int out_h) {
     s_last_out_w = out_w;

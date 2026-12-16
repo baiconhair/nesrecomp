@@ -5,6 +5,7 @@
  * boot, write-noted/debounced flush + atexit, import/clear for the launcher.
  */
 #include "save_ram.h"
+#include "config.h"
 #include "nes_runtime.h"   /* extern uint8_t g_sram[0x2000]; */
 
 #include <stdio.h>
@@ -26,8 +27,13 @@
 #endif
 
 #define SRAM_LEN 0x2000
+#ifdef __ANDROID__
+#define SRAM_FLUSH_DEBOUNCE_MS     2000ULL
+#define SRAM_FLUSH_MAX_DIRTY_MS   10000ULL
+#else
 #define SRAM_FLUSH_DEBOUNCE_MS     15000ULL
 #define SRAM_FLUSH_MAX_DIRTY_MS   120000ULL
+#endif
 
 /* ---- state ---- */
 static int      s_active = 0;                /* runtime persistence on (load/flush) */
@@ -53,22 +59,6 @@ static uint64_t monotonic_ms(void) {
 #endif
 }
 
-/* ---- exe-dir helper ---- */
-
-/* Directory containing the running executable, with trailing separator.
- * Falls back to "./" when the path can't be determined. */
-static void exe_dir(char *out, size_t max_len) {
-#ifdef _WIN32
-    char p[MAX_PATH];
-    DWORD n = GetModuleFileNameA(NULL, p, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        char *sep = strrchr(p, '\\');
-        if (!sep) sep = strrchr(p, '/');
-        if (sep) { *(sep + 1) = '\0'; snprintf(out, max_len, "%s", p); return; }
-    }
-#endif
-    snprintf(out, max_len, "./");
-}
 
 /* Lowercase a-z0-9_- filename stem from an arbitrary game name. */
 static void sanitize_stem(const char *name, char *out, size_t max_len) {
@@ -148,7 +138,7 @@ static void resolve_path(const char *basename, const char *default_title) {
                       s_basename, sizeof(s_basename));
 
     char dir[1024];
-    exe_dir(dir, sizeof(dir));
+    nesrecomp_exe_dir(dir, sizeof(dir));
     char saves_dir[1024];
     snprintf(saves_dir, sizeof(saves_dir), "%ssaves", dir);
     save_ram_mkdir(saves_dir);   /* ignore EEXIST */

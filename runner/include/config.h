@@ -17,9 +17,13 @@ typedef struct {
     int linear_filter;    /* bilinear (1) vs nearest (0); default 0 */
     int renderer;         /* game output: 0 accelerated, 1 software; default 0 */
     int widescreen;       /* experimental 16:9 (per-game; SMB); default 0 */
+    int aspect_mode;      /* NesAspectMode: 0 STOCK, 1 16:9, 4 FIT */
+    int zoom_mode;        /* NesZoomMode: 0 100%, 1 115%, 2 125% */
 
     /* Audio (always on) */
     int volume;           /* 0..100; default 100 */
+    int stereo_sfx;       /* 0 off (mono, opt-in default), 1 directional stereo SFX */
+    int stereo_sfx_width; /* 0..100 stereo separation width percentage; default 75 */
 
     /* Logical seats. Games opt into seats 3/4 via NESRECOMP_INPUT_SEATS. */
     int player_src[4];    /* 0 none, 1 keyboard, 2 gamepad */
@@ -48,8 +52,10 @@ typedef struct {
     int overclock_pct;               /* 0..400 percent; default 100 */
     int smooth_sprites;              /* 0 off, 1 on; default 1 */
     int wide_actors;                 /* 0 off, 1 on; default 0 */
-    int reflections;                 /* 0 off, 1 on; default 1 */
+    int reflections;                 /* 0 off, 1 on; default 0 */
     int clean_scrolling;             /* 0 off, 1 on; default 1 */
+    int expand_hud;                  /* 0 off (black HUD margins), 1 on (extend HUD); default 1 */
+    int margin_style;                /* 0 off, 1 fade, 2 border, 3 mist, 4 raw; default 1 */
     int jump_buffer_frames;          /* 0 off, 1..15 frames; default 0 */
     int coyote_time_frames;          /* 0 off, 1..15 frames; default 0 */
 } NesConfig;

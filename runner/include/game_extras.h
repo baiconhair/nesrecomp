@@ -79,6 +79,9 @@ void game_run_main(void);
  * framebuf is g_render_width * 240 ARGB8888 pixels. */
 void game_post_render(uint32_t *framebuf);
 
+/* Optional game zoom composition hook. If returns 1, presented frame height is *out_present_h. */
+int game_compose_zoom_frame(const uint32_t *src, uint32_t *dst, int width, int *out_present_h);
+
 /* Fill game-specific data in the debug frame record.
  * Called each frame from debug_server_record_frame().
  * Cast record to NESFrameRecord* and write up to 16 bytes into game_data[]. */

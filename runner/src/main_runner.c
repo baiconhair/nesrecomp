@@ -504,13 +504,17 @@ static uint32_t          *s_present_buf = NULL;
  * Rendering into s_zapper_snapbuf keeps the two paths symmetric and leaves the
  * display buffer untouched. */
 static uint32_t          *s_zapper_snapbuf = NULL;
+static uint32_t          *s_zoom_buf = NULL;
+static int               s_last_logical_w = 0;
+static int               s_last_logical_h = 0;
 
 static void video_alloc_buffers(void) {
     if (s_framebuf) return;
     s_framebuf       = (uint32_t *)calloc(1, VIDEO_BUF_BYTES);
     s_present_buf    = (uint32_t *)calloc(1, VIDEO_BUF_BYTES);
     s_zapper_snapbuf = (uint32_t *)calloc(1, VIDEO_BUF_BYTES);
-    if (!s_framebuf || !s_present_buf || !s_zapper_snapbuf) {
+    s_zoom_buf       = (uint32_t *)calloc(1, VIDEO_BUF_BYTES);
+    if (!s_framebuf || !s_present_buf || !s_zapper_snapbuf || !s_zoom_buf) {
         fprintf(stderr, "[Video] framebuffer allocation failed\n");
         exit(1);
     }
@@ -552,10 +556,16 @@ static void video_apply_pending(void) {
             SDL_DestroyTexture(s_hd_texture); s_hd_texture = NULL;
             hdpack_unload();
             s_hd_scale = 1;
-            SDL_RenderSetLogicalSize(s_renderer, g_render_width, 240);
+            int h = s_last_logical_h > 0 ? s_last_logical_h : 240;
+            SDL_RenderSetLogicalSize(s_renderer, g_render_width, h);
+            s_last_logical_w = g_render_width;
+            s_last_logical_h = h;
         }
     } else {
-        SDL_RenderSetLogicalSize(s_renderer, g_render_width, 240);
+        int h = s_last_logical_h > 0 ? s_last_logical_h : 240;
+        SDL_RenderSetLogicalSize(s_renderer, g_render_width, h);
+        s_last_logical_w = g_render_width;
+        s_last_logical_h = h;
     }
     printf("[Video] render width %d (%dL + 256 + %dR), aspect %s\n",
            g_render_width, g_widescreen_left, g_widescreen_right,
@@ -749,8 +759,9 @@ static const uint8_t s_font8[96][8] = {
 
 /* Draw one character directly via SDL_RenderFillRect. font8x8_basic: bit0 = leftmost pixel. */
 static void watch_draw_char(int x, int y, char c, int sc, uint8_t r, uint8_t g, uint8_t b) {
-    if (c < 0x20 || c > 0x7F) c = '?';
-    const uint8_t *glyph = s_font8[(uint8_t)c - 0x20];
+    unsigned char uc = (unsigned char)c;
+    if (uc < 0x20 || uc > 0x7F) uc = '?';
+    const uint8_t *glyph = s_font8[uc - 0x20];
     SDL_SetRenderDrawColor(s_watch_renderer, r, g, b, 255);
     for (int gy = 0; gy < 8; gy++)
         for (int gx = 0; gx < 8; gx++)
@@ -871,8 +882,9 @@ static void update_apu_output_state(void) {
 }
 #define AUDIO_SAMPLES_PER_FRAME 735
 #define AUDIO_MAX_SAMPLES_PER_FRAME 900
+#define AUDIO_CHANNELS           2
 #define AUDIO_SOURCE_RATE        44100.0
-static int16_t            s_audio_frame[AUDIO_MAX_SAMPLES_PER_FRAME];
+static int16_t            s_audio_frame[AUDIO_MAX_SAMPLES_PER_FRAME * AUDIO_CHANNELS];
 /* Carry-accumulator sample push: the guest's true frame length (measured as
  * the delta between consecutive VBlank boundary cycle stamps) converts into a
  * fractional sample count at the APU source rate. Each frame pushes
@@ -927,17 +939,17 @@ static void audio_diagnostics_exit_report(void) {
 }
 
 /* SDL audio callback (round-2): runs on the audio thread at the device's steady
- * cadence and pulls mono samples from the bridge. This is the consumer that the
- * old push model lacked; it never stalls on video-frame jitter. */
+ * cadence and pulls stereo interleaved samples from the bridge. This is the
+ * consumer that the old push model lacked; it never stalls on video-frame jitter. */
 static void nes_audio_cb(void *ud, Uint8 *stream, int len) {
     (void)ud;
-    int frames = len / (int)sizeof(int16_t);   /* mono S16 */
+    int frames = len / (int)(sizeof(int16_t) * AUDIO_CHANNELS);   /* stereo S16 */
     if (s_bridge_ready) {
         SDL_LockMutex(s_audio_mtx);
         rab_pull(&s_bridge, (int16_t *)stream, frames);
         SDL_UnlockMutex(s_audio_mtx);
         recomp_audio_debug_push_i16("t3_bridge_out", (int16_t *)stream,
-                                    frames, s_bridge.cfg.host_rate, 1);
+                                    frames, s_bridge.cfg.host_rate, AUDIO_CHANNELS);
     } else {
         SDL_memset(stream, 0, (size_t)len);
     }
@@ -1168,6 +1180,11 @@ static void benchmark_write_results(Uint64 end_counter) {
     }
     fprintf(f, "}\n");
     if (s_benchmark_output && f != stdout) fclose(f);
+}
+
+int __attribute__((weak)) game_compose_zoom_frame(const uint32_t *src, uint32_t *dst, int width, int *out_present_h) {
+    (void)src; (void)dst; (void)width; (void)out_present_h;
+    return 0;
 }
 
 /* ---- VBlank callback (called from ppu_read_reg when $2002 bit7 fires) ---- */
@@ -1422,11 +1439,9 @@ smoke_skip_input:
      * responsible for gating the game's actual NMI handler on
      * (g_ppuctrl & 0x80) and the nested-depth check internally. */
     if (getenv("NESRECOMP_TRACE_STATE")) {
-        static uint64_t s_state_dbg_frame = 0;
         s_state_pre33  = g_ram[0x33];
         s_state_nmi_en = (g_ppuctrl >> 7) & 1;
         s_state_depth  = runtime_get_vblank_depth();
-        s_state_dbg_frame = g_frame_count;
     }
     if ((g_ppuctrl & 0x80) && runtime_get_vblank_depth() > 1) {
         if (g_nested_nmi_policy == NESTED_NMI_RUN_HANDLER) {
@@ -1633,16 +1648,16 @@ smoke_skip_input:
         if (s_synth_mode == -2) s_synth_mode = recomp_audio_synth_mode();
         if (s_synth_mode != RAD_SYNTH_OFF)
             recomp_audio_synth_fill(s_synth_mode, s_audio_frame,
-                                    push_n, 1, AUDIO_SOURCE_RATE, &s_synth_pos);
+                                    push_n, AUDIO_CHANNELS, AUDIO_SOURCE_RATE, &s_synth_pos);
         else
-            apu_generate(s_audio_frame, push_n);
+            apu_generate_stereo(s_audio_frame, push_n);
 
         /* T1: raw emulator-rate PCM, before volume. */
         recomp_audio_debug_push_i16("t1_apu", s_audio_frame,
-                                    push_n, AUDIO_SOURCE_RATE, 1);
+                                    push_n, AUDIO_SOURCE_RATE, AUDIO_CHANNELS);
 
         /* T0: per-channel raw DAC levels for the same 735-sample window
-         * (pulse1/pulse2/triangle/noise/dmc), staged by apu_generate. NULL
+         * (pulse1/pulse2/triangle/noise/dmc), staged by apu_generate_stereo. NULL
          * when capture is off; skipped when a synth source replaced the APU. */
         if (s_synth_mode == RAD_SYNTH_OFF) {
             static const char *t0_names[5] =
@@ -1657,18 +1672,37 @@ smoke_skip_input:
         /* Trusted mods share the NES device and clock-domain bridge. Mix on
          * the producer thread before launcher volume so APU and overlays obey
          * the same user setting and the callback remains game-agnostic. */
+#if defined(NESRECOMP_ENABLE_MODS) && NESRECOMP_ENABLE_MODS
+        {
+            int16_t mod_mono[AUDIO_MAX_SAMPLES_PER_FRAME];
+            memset(mod_mono, 0, (size_t)push_n * sizeof(int16_t));
+            nes_mod_audio_mix(mod_mono, push_n);
+            for (int i = 0; i < push_n; i++) {
+                int32_t m = mod_mono[i];
+                if (m != 0) {
+                    int32_t l = (int32_t)s_audio_frame[i * 2 + 0] + m;
+                    int32_t r = (int32_t)s_audio_frame[i * 2 + 1] + m;
+                    if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+                    if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+                    s_audio_frame[i * 2 + 0] = (int16_t)l;
+                    s_audio_frame[i * 2 + 1] = (int16_t)r;
+                }
+            }
+        }
+#else
         nes_mod_audio_mix(s_audio_frame, push_n);
+#endif
 
         /* Apply the launcher volume (0..100) as a linear scale. */
         int vol = g_nes_config.volume;
         if (vol < 100) {
             if (vol < 0) vol = 0;
-            for (int i = 0; i < push_n; i++)
+            for (int i = 0; i < push_n * AUDIO_CHANNELS; i++)
                 s_audio_frame[i] = (int16_t)((int)s_audio_frame[i] * vol / 100);
         }
         /* T2: what the bridge receives. */
         recomp_audio_debug_push_i16("t2_bridge_in", s_audio_frame,
-                                    push_n, AUDIO_SOURCE_RATE, 1);
+                                    push_n, AUDIO_SOURCE_RATE, AUDIO_CHANNELS);
 
         if (s_bridge_ready) {
             SDL_LockMutex(s_audio_mtx);
@@ -1686,9 +1720,9 @@ smoke_skip_input:
         } else {
             /* legacy fallback (bridge failed to init): raw queue push, capped
              * so a stalled consumer cannot accumulate an unbounded backlog. */
-            if (SDL_GetQueuedAudioSize(s_audio_dev) < (Uint32)(AUDIO_SOURCE_RATE * 0.15 * sizeof(int16_t)))
+            if (SDL_GetQueuedAudioSize(s_audio_dev) < (Uint32)(AUDIO_SOURCE_RATE * 0.15 * sizeof(int16_t) * AUDIO_CHANNELS))
                 SDL_QueueAudio(s_audio_dev, s_audio_frame,
-                               push_n * sizeof(int16_t));
+                               (Uint32)(push_n * sizeof(int16_t) * AUDIO_CHANNELS));
         }
     }
 
@@ -2125,7 +2159,20 @@ smoke_skip_input:
             color_lut_apply(s_framebuf, s_present_buf, g_render_width, 240);
             present = s_present_buf;
         }
+
+        int present_h = 240;
+        if (s_zoom_buf && game_compose_zoom_frame(present, s_zoom_buf, g_render_width, &present_h)) {
+            present = s_zoom_buf;
+        }
+
+        if (g_render_width != s_last_logical_w || present_h != s_last_logical_h) {
+            SDL_RenderSetLogicalSize(s_renderer, g_render_width, present_h);
+            s_last_logical_w = g_render_width;
+            s_last_logical_h = present_h;
+        }
+
         SDL_RenderClear(s_renderer);
+        SDL_Rect src_rect = { 0, 0, g_render_width, present_h };
         if (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active()) {
             /* HD pack active: upscale the native frame + per-pixel side channel
              * into the HD buffer, present the HD texture. (A game-owned wide
@@ -2134,8 +2181,8 @@ smoke_skip_input:
             SDL_UpdateTexture(s_hd_texture, NULL, s_hd_buf, g_render_width * s_hd_scale * 4);
             SDL_RenderCopy(s_renderer, s_hd_texture, NULL, NULL);
         } else {
-            SDL_UpdateTexture(s_texture, NULL, present, g_render_width * 4);
-            SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+            SDL_UpdateTexture(s_texture, &src_rect, present, g_render_width * 4);
+            SDL_RenderCopy(s_renderer, s_texture, &src_rect, NULL);
         }
         SDL_RenderPresent(s_renderer);
         if (s_startup_first_frame) {
@@ -2445,7 +2492,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         SDL_memset(&want, 0, sizeof(want));
         want.freq     = 44100;
         want.format   = AUDIO_S16SYS;
-        want.channels = 1;
+        want.channels = AUDIO_CHANNELS;
         want.samples  = 512;
         want.callback = nes_audio_cb;   /* round-2: pull from the bridge */
         SDL_AudioSpec got;
@@ -2457,7 +2504,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         } else {
             s_audio_mtx = SDL_CreateMutex();
             rab_config rc; rab_config_defaults(&rc);
-            rc.channels    = 1;
+            rc.channels    = AUDIO_CHANNELS;
             rc.source_rate = 44100.0;
             rc.host_rate   = (double)got.freq;
             /* Video-paced bursts (~100 ms swing) plus the carry-accumulator
@@ -2718,6 +2765,19 @@ void runner_set_aspect_mode(int mode) {
 
 int runner_get_aspect_mode(void) {
     return (int)nes_video_aspect_mode();
+}
+
+void runner_set_zoom_mode(int mode) {
+    nes_video_set_zoom_mode((NesZoomMode)mode);
+    if (nes_video_aspect_mode() == NES_ASPECT_FIT && s_renderer) {
+        int out_w = 0, out_h = 0;
+        SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
+        nes_video_on_window_resized(out_w, out_h);
+    }
+}
+
+int runner_get_zoom_mode(void) {
+    return (int)nes_video_zoom_mode();
 }
 
 void runner_pause_audio(int pause_on) {

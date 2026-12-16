@@ -61,15 +61,16 @@ void nesrecomp_exe_dir(char *out, size_t max_len) {
 NesConfig g_nes_config = {
     /*window_scale*/ 3, /*fullscreen*/ 0, /*integer_scale*/ 1, /*linear_filter*/ 0,
     /*renderer*/ 0, /*widescreen*/ 0,
-    /*volume*/ 100,
+    /*aspect_mode*/ 0, /*zoom_mode*/ 0,
+    /*volume*/ 100, /*stereo_sfx*/ 0, /*stereo_sfx_width*/ 75,
     /*player_src*/ { 1, 2, 2, 2 }, /*deadzone*/ { 30, 30, 30, 30 },
     /*skip_launcher*/ 0,
     /*netplay*/ "Player", "ws://netplay.technicallycomputers.ca:8765",
     /*hdpack_enabled*/ 1, /*hdpack_dir*/ "",  /* on by default; loads <exe>/hdpack if present */
     {{0}}, {-1, -1, -1, -1},
     /*no_slowdown*/ 0, /*overclock_pct*/ 100,
-    /*smooth_sprites*/ 1, /*wide_actors*/ 0, /*reflections*/ 1,
-    /*clean_scrolling*/ 1,
+    /*smooth_sprites*/ 1, /*wide_actors*/ 0, /*reflections*/ 0,
+    /*clean_scrolling*/ 1, /*expand_hud*/ 1, /*margin_style*/ 1,
     /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0,
 };
 
@@ -77,24 +78,30 @@ void config_set_defaults(NesConfig *c) {
     NesConfig d = {
         3, 0, 1, 0,
         0, 0,
-        100,
+        0, 0,
+        100, 0, 75,
         { 1, 2, 2, 2 }, { 30, 30, 30, 30 },
         0,
         "Player", "ws://netplay.technicallycomputers.ca:8765",
         1, "",
         {{0}}, {-1, -1, -1, -1},
         0, 100,
-        1, 0, 1,
-        1,
+        1, 0, 0,
+        1, 1, 1,
         0, 0,
     };
 #ifdef __ANDROID__
     d.widescreen = 1;
+    d.aspect_mode = 4;
+    d.zoom_mode = 1;
     d.no_slowdown = 1;
     d.overclock_pct = 100;
     d.wide_actors = 1;
+    d.reflections = 0;
     d.smooth_sprites = 0;
     d.clean_scrolling = 1;
+    d.expand_hud = 1;
+    d.margin_style = 1;
     d.linear_filter = 0;
     d.player_src[0] = 2;
     d.skip_launcher = 1;
@@ -158,7 +165,11 @@ void config_load(const char *path) {
         else if (!strcmp(key, "LinearFilter"))  g_nes_config.linear_filter = val ? 1 : 0;
         else if (!strcmp(key, "Renderer"))      g_nes_config.renderer      = clampi(val, 0, 1);
         else if (!strcmp(key, "Widescreen"))    g_nes_config.widescreen    = val ? 1 : 0;
+        else if (!strcmp(key, "AspectMode"))    g_nes_config.aspect_mode   = clampi(val, 0, 4);
+        else if (!strcmp(key, "ZoomMode"))      g_nes_config.zoom_mode     = clampi(val, 0, 2);
         else if (!strcmp(key, "Volume"))        g_nes_config.volume        = clampi(val, 0, 100);
+        else if (!strcmp(key, "StereoSfx"))     g_nes_config.stereo_sfx    = val ? 1 : 0;
+        else if (!strcmp(key, "StereoSfxWidth")) g_nes_config.stereo_sfx_width = clampi(val, 0, 100);
         else if (!strcmp(key, "Player1Source")) g_nes_config.player_src[0] = clampi(val, 0, 2);
         else if (!strcmp(key, "Player2Source")) g_nes_config.player_src[1] = clampi(val, 0, 2);
         else if (!strcmp(key, "Player3Source")) g_nes_config.player_src[2] = clampi(val, 0, 2);
@@ -179,8 +190,18 @@ void config_load(const char *path) {
         else if (!strcmp(key, "OverclockPercent")) g_nes_config.overclock_pct = clampi(val, 0, 400);
         else if (!strcmp(key, "SmoothSprites"))    g_nes_config.smooth_sprites = val ? 1 : 0;
         else if (!strcmp(key, "WideActors"))       g_nes_config.wide_actors    = val ? 1 : 0;
-        else if (!strcmp(key, "Reflections"))      g_nes_config.reflections    = val ? 1 : 0;
+        else if (!strcmp(key, "Reflections") || !strcmp(key, "WaterReflections"))
+            g_nes_config.reflections = val ? 1 : 0;
         else if (!strcmp(key, "CleanScrolling"))   g_nes_config.clean_scrolling = val ? 1 : 0;
+        else if (!strcmp(key, "ExpandHud"))        g_nes_config.expand_hud      = val ? 1 : 0;
+        else if (!strcmp(key, "MarginStyle")) {
+            if (!strcasecmp(valstr, "off"))         g_nes_config.margin_style = 0;
+            else if (!strcasecmp(valstr, "fade"))   g_nes_config.margin_style = 1;
+            else if (!strcasecmp(valstr, "border")) g_nes_config.margin_style = 2;
+            else if (!strcasecmp(valstr, "mist"))   g_nes_config.margin_style = 3;
+            else if (!strcasecmp(valstr, "raw"))    g_nes_config.margin_style = 4;
+            else                                    g_nes_config.margin_style = clampi(val, 0, 4);
+        }
         else if (!strcasecmp(key, "JumpBuffer") || !strcasecmp(key, "jump_buffer"))
             g_nes_config.jump_buffer_frames = parse_frames_val(valstr, 6);
         else if (!strcasecmp(key, "CoyoteTime") || !strcasecmp(key, "coyote_time"))
@@ -205,10 +226,14 @@ void config_save(const char *path) {
     fprintf(f, "LinearFilter = %d\n",  c->linear_filter);
     fprintf(f, "Renderer = %d\n",      c->renderer);
     fprintf(f, "Widescreen = %d\n",    c->widescreen);
+    fprintf(f, "AspectMode = %d\n",    c->aspect_mode);
+    fprintf(f, "ZoomMode = %d\n",      c->zoom_mode);
     fprintf(f, "HdPackEnabled = %d\n", c->hdpack_enabled);
     fprintf(f, "HdPackDir = %s\n",     c->hdpack_dir);
     fprintf(f, "[Audio]\n");
-    fprintf(f, "Volume = %d\n",        c->volume);
+    fprintf(f, "Volume = %d\n",         c->volume);
+    fprintf(f, "StereoSfx = %d\n",      c->stereo_sfx);
+    fprintf(f, "StereoSfxWidth = %d\n", c->stereo_sfx_width);
     fprintf(f, "[Input]\n");
     fprintf(f, "Player1Source = %d\n", c->player_src[0]);
     fprintf(f, "Player2Source = %d\n", c->player_src[1]);
@@ -230,6 +255,8 @@ void config_save(const char *path) {
     fprintf(f, "WideActors = %d\n",       c->wide_actors);
     fprintf(f, "Reflections = %d\n",      c->reflections);
     fprintf(f, "CleanScrolling = %d\n",   c->clean_scrolling);
+    fprintf(f, "ExpandHud = %d\n",        c->expand_hud);
+    fprintf(f, "MarginStyle = %d\n",      c->margin_style);
     fprintf(f, "JumpBuffer = %d\n",       c->jump_buffer_frames);
     fprintf(f, "CoyoteTime = %d\n",       c->coyote_time_frames);
     fclose(f);

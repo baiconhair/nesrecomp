@@ -16,6 +16,17 @@ uint8_t apu_read_status(void);
  * Call once per VBlank (n_samples = 735 at 44100 Hz / 60 fps). */
 void    apu_generate(int16_t *buf, int n_samples);
 
+/* Generate n_frames stereo interleaved int16 frames (L, R) into buf_lr.
+ * buf_lr must hold at least (n_frames * 2) int16_t values. */
+void    apu_generate_stereo(int16_t *buf_lr, int n_frames);
+
+/* Set presentation-only stereo pan for hardware channel ch:
+ * ch: 0=pulse1, 1=pulse2, 2=triangle, 3=noise, 4=dmc.
+ * pan: -1.0 (full left) .. 0.0 (center) .. +1.0 (full right).
+ * Host-only presentation state (excluded from emulation state blobs). */
+void    apu_set_channel_pan(int ch, float pan);
+void    apu_reset_channel_pans(void);
+
 /* Advance the APU frame sequencer's IRQ flag by `cpu_cycles` CPU cycles.
  * NMI-independent: code that runs with NMI disabled (blargg APU tests, any
  * main-thread $4015 poll) still sees the frame IRQ assert.  Call from the

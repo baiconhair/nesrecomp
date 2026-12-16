@@ -78,17 +78,27 @@ typedef enum {
     NES_ASPECT_COUNT
 } NesAspectMode;
 
+typedef enum NesZoomMode {
+    NES_ZOOM_100 = 0, /* 240p (1.00x) */
+    NES_ZOOM_115 = 1, /* 208p (~1.15x) */
+    NES_ZOOM_125 = 2, /* 192p (1.25x) */
+    NES_ZOOM_COUNT
+} NesZoomMode;
+
 /* Pure geometry. */
 int         nes_video_width_for_aspect(double aspect);              /* even, clamped [256, MAX] */
 int         nes_video_width_for(NesAspectMode mode, int out_w, int out_h);
 const char *nes_video_aspect_name(NesAspectMode mode);              /* "stock" "16:9" ... "fit" */
 int         nes_video_aspect_from_name(const char *name, NesAspectMode *out); /* accepts 16:9, 16-9, 16x9, fit, adaptive, stock, 4:3 */
+int         nes_video_visible_height(void);
 
 /* Requests (queued; applied at the frame boundary, or immediately before the
  * window exists). Idempotent: a request equal to the current geometry is a
  * no-op, so a game may re-assert its mode every frame. */
 void nes_video_set_aspect_mode(NesAspectMode mode);
 NesAspectMode nes_video_aspect_mode(void);
+void nes_video_set_zoom_mode(NesZoomMode zoom);
+NesZoomMode nes_video_zoom_mode(void);
 void nes_video_request_width(int width);                 /* symmetric margins */
 void nes_video_request_margins(int left, int right);     /* explicit margins */
 

@@ -89,6 +89,7 @@ void ppu_renderer_set_sprite_alpha_hook(PpuSpriteAlphaFn fn, void *user) {
 int      g_render_irq_fired    = 0;   /* 1 if IRQ fired during last render */
 int      g_render_irq_scanline = -1;  /* scanline where IRQ fired */
 uint8_t  g_render_irq_ppuctrl_before = 0;
+uint8_t  g_render_irq_ppumask_before = 0;
 uint8_t  g_render_irq_ppuctrl_after  = 0;
 uint8_t  g_render_irq_scrollx_before = 0;
 uint8_t  g_render_irq_scrolly_before = 0;
@@ -365,6 +366,16 @@ int ppu_renderer_background_opaque(int framebuffer_x, int y) {
                                 framebuffer_x] != 0;
 }
 
+const uint8_t *ppu_renderer_get_bg_opaque_snapshot(int *out_width) {
+    if (out_width) *out_width = s_bg_opaque_snapshot ? s_bg_opaque_width : 0;
+    return s_bg_opaque_snapshot;
+}
+
+const uint32_t *ppu_renderer_get_bg_color_snapshot(int *out_width) {
+    if (out_width) *out_width = s_bg_color_snapshot ? s_bg_opaque_width : 0;
+    return s_bg_color_snapshot;
+}
+
 void ppu_renderer_set_background_opaque_frame(const uint8_t *pixels,
                                               int width, int height) {
     if (!pixels || height != 240 || !prepare_bg_opaque_snapshot(width))
@@ -460,6 +471,7 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
         return;
     if (mapper_clock_scanline()) {
         g_render_irq_ppuctrl_before = g_ppuctrl;
+        g_render_irq_ppumask_before = g_ppumask;
         g_render_irq_scrollx_before = g_ppuscroll_x;
         g_render_irq_scrolly_before = g_ppuscroll_y;
         if (!s_chr_pre_irq_valid) {
@@ -545,6 +557,7 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
     uint8_t render_oam[0x100];
     uint16_t render_oam_x16[64];
     uint8_t render_start_mask = g_ppumask;
+    g_render_irq_ppumask_before = render_start_mask;
     memcpy(render_oam, g_ppu_oam, sizeof(render_oam));
     memcpy(render_oam_x16, g_oam_x16, sizeof(render_oam_x16));
 
