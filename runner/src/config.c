@@ -68,13 +68,13 @@ void nesrecomp_exe_dir(char *out, size_t max_len) {
     snprintf(out, max_len, "./");
 }
 
-/* Defaults: P1 keyboard, P2 gamepad; 3x window; nearest, integer-scaled. */
+/* Defaults: P1 keyboard + gamepad, P2 gamepad; 3x window; nearest, integer-scaled. */
 NesConfig g_nes_config = {
     /*window_scale*/ 3, /*fullscreen*/ 0, /*integer_scale*/ 1, /*linear_filter*/ 0,
     /*renderer*/ 0, /*widescreen*/ 0,
     /*aspect_mode*/ 0, /*zoom_mode*/ 0,
     /*volume*/ 100, /*stereo_sfx*/ 0, /*stereo_sfx_width*/ 75,
-    /*player_src*/ { 1, 2, 2, 2 }, /*deadzone*/ { 30, 30, 30, 30 },
+    /*player_src*/ { 3, 2, 2, 2 }, /*deadzone*/ { 30, 30, 30, 30 },
     /*skip_launcher*/ 0,
     /*netplay*/ "Player", "ws://netplay.technicallycomputers.ca:8765",
     /*hdpack_enabled*/ 1, /*hdpack_dir*/ "",  /* on by default; loads <exe>/hdpack if present */
@@ -91,7 +91,7 @@ void config_set_defaults(NesConfig *c) {
         0, 0,
         0, 0,
         100, 0, 75,
-        { 1, 2, 2, 2 }, { 30, 30, 30, 30 },
+        { 3, 2, 2, 2 }, { 30, 30, 30, 30 },
         0,
         "Player", "ws://netplay.technicallycomputers.ca:8765",
         1, "",
@@ -181,7 +181,7 @@ void config_load(const char *path) {
         else if (!strcmp(key, "Volume"))        g_nes_config.volume        = clampi(val, 0, 100);
         else if (!strcmp(key, "StereoSfx"))     g_nes_config.stereo_sfx    = val ? 1 : 0;
         else if (!strcmp(key, "StereoSfxWidth")) g_nes_config.stereo_sfx_width = clampi(val, 0, 100);
-        else if (!strcmp(key, "Player1Source")) g_nes_config.player_src[0] = clampi(val, 0, 2);
+        else if (!strcmp(key, "Player1Source")) g_nes_config.player_src[0] = clampi(val, 0, 3);
         else if (!strcmp(key, "Player2Source")) g_nes_config.player_src[1] = clampi(val, 0, 2);
         else if (!strcmp(key, "Player3Source")) g_nes_config.player_src[2] = clampi(val, 0, 2);
         else if (!strcmp(key, "Player4Source")) g_nes_config.player_src[3] = clampi(val, 0, 2);

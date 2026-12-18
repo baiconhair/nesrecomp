@@ -278,8 +278,8 @@ static uint8_t rb_sample_local_pad(void) {
     src = g_nes_config.player_src[0];
     {
         const uint8_t *keys = SDL_GetKeyboardState(NULL);
-        if (src == 1) pad |= keybinds_read_player(keys, 1);
-        if (src == 2) pad |= controller_read_player(1);
+        if (src & 1) pad |= keybinds_read_player(keys, 1);
+        if (src & 2) pad |= controller_read_player(1);
     }
     return pad;
 }
@@ -1341,11 +1341,11 @@ void nes_vblank_callback(void) {
     /* Update controllers from keyboard state via configurable keybinds */
     if (!headless_run_active()) {
         const uint8_t *keys = SDL_GetKeyboardState(NULL);
-        /* P1 may use keyboard or gamepad. P2 is an explicitly assigned gamepad
-         * (or a netplay peer), never a second hidden keyboard layout. */
+        /* P1 may use keyboard (1), gamepad (2), or both simultaneously (3).
+         * P2 is an explicitly assigned gamepad (or a netplay peer). */
         int s1 = g_nes_config.player_src[0], s2 = g_nes_config.player_src[1];
-        uint8_t btn = (uint8_t)((s1 == 1 ? keybinds_read_player(keys, 1) : 0) |
-                                (s1 == 2 ? controller_read_player(1)      : 0));
+        uint8_t btn = (uint8_t)(((s1 & 1) ? keybinds_read_player(keys, 1) : 0) |
+                                ((s1 & 2) ? controller_read_player(1)      : 0));
 #ifdef __ANDROID__
         extern uint8_t kirby_android_read_buttons(void);
         btn |= kirby_android_read_buttons();

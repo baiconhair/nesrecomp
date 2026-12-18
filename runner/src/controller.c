@@ -36,7 +36,7 @@ static void assign_seats(void) {
         else s_route[p]=-1;
     }
     for (int pass=0;pass<3;++pass) for (int p=0;p<MAX_PADS;++p) {
-        if (s_route[p]>=0 || g_nes_config.player_src[p]!=2) continue;
+        if (s_route[p]>=0 || !(g_nes_config.player_src[p] & 2)) continue;
         const char *wanted=g_nes_config.player_gamepad_guid[p];
         int instance=g_nes_config.player_gamepad_instance[p];
         for (int d=0;d<MAX_PADS;++d) {
