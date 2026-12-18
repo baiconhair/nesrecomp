@@ -80,7 +80,7 @@ NesConfig g_nes_config = {
     /*hdpack_enabled*/ 1, /*hdpack_dir*/ "",  /* on by default; loads <exe>/hdpack if present */
     {{0}}, {-1, -1, -1, -1},
     /*no_slowdown*/ 0, /*overclock_pct*/ 100,
-    /*smooth_sprites*/ 1, /*wide_actors*/ 0, /*reflections*/ 0,
+    /*smooth_sprites*/ 0, /*wide_actors*/ 0, /*reflections*/ 0,
     /*clean_scrolling*/ 1, /*expand_hud*/ 1, /*margin_style*/ 1,
     /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0,
 };
@@ -97,7 +97,7 @@ void config_set_defaults(NesConfig *c) {
         1, "",
         {{0}}, {-1, -1, -1, -1},
         0, 100,
-        1, 0, 0,
+        0, 0, 0,
         1, 1, 1,
         0, 0,
     };

@@ -50,7 +50,7 @@ typedef struct {
     /* Enhancements */
     int no_slowdown;                 /* 0 off, 1 on; default 0 */
     int overclock_pct;               /* 0..400 percent; default 100 */
-    int smooth_sprites;              /* 0 off, 1 on; default 1 */
+    int smooth_sprites;              /* 0 off, 1 on; default 0 */
     int wide_actors;                 /* 0 off, 1 on; default 0 */
     int reflections;                 /* 0 off, 1 on; default 0 */
     int clean_scrolling;             /* 0 off, 1 on; default 1 */
