@@ -188,6 +188,13 @@ static void mask_to_names(uint32_t mask, char *out, size_t n) {
 static char s_ini_path[512] = {0};
 
 static void derive_ini_path(const char *exe_path) {
+    const char *rl_data = getenv("RECOMPLAUNCHER_DATA");
+    if (rl_data && rl_data[0]) {
+        size_t len = strlen(rl_data);
+        int has_sep = (rl_data[len - 1] == '/' || rl_data[len - 1] == '\\');
+        snprintf(s_ini_path, sizeof(s_ini_path), has_sep ? "%skeybinds.ini" : "%s/keybinds.ini", rl_data);
+        return;
+    }
 #ifdef __linux__
     /* Match the launcher's persistent AppImage directory, not the temporary
      * read-only mount containing argv[0]. NULL still means the caller's cwd. */
