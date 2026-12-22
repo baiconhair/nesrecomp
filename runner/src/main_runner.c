@@ -175,12 +175,16 @@ static void run_guest_execution(void) {
 static int         s_smoke_hash_frames[SMOKE_MAX_HASHES];
 static int         s_smoke_hash_count = 0;
 
-/* ---- Uncapped benchmark mode (--benchmark N) ----
- * Runs the same fully-rendered headless frame path as --smoke, but avoids
- * periodic framebuffer hashing and times only the requested post-warmup
- * frames. This deliberately excludes SDL presentation, audio, pacing, and
- * process startup. */
+/* ---- Uncapped benchmark mode (--benchmark N [--benchmark-sdl]) ----
+ * By default, runs headless with ppu_simulate_frame_minimal() (unless
+ * NESRECOMP_FORCE_RENDER=1 is set), avoiding periodic framebuffer hashing and
+ * timing only the requested post-warmup frames. This excludes SDL
+ * presentation, audio, pacing, and process startup.
+ * With --benchmark-sdl (non-headless builds only), initializes SDL video
+ * without VSync or audio and runs the full render + texture upload +
+ * SDL_RenderPresent path uncapped. */
 static int         s_benchmark_frames = 0;
+static int         s_benchmark_sdl = 0;
 static int         s_benchmark_warmup = 300;
 static const char *s_benchmark_output = NULL;
 static Uint64      s_benchmark_start = 0;
@@ -191,12 +195,14 @@ static Uint64      s_benchmark_post_nmi_ticks = 0;
 static Uint64      s_benchmark_sprite0_ticks = 0;
 static Uint64      s_benchmark_ppu_ticks = 0;
 static Uint64      s_benchmark_post_render_ticks = 0;
+static Uint64      s_benchmark_present_ticks = 0;
 
 #ifndef NESRECOMP_BENCH_BUILD_ID
 #define NESRECOMP_BENCH_BUILD_ID __DATE__ " " __TIME__
 #endif
 
 static int headless_run_active(void) {
+    if (s_benchmark_sdl) return 0;
     return s_smoke_frames > 0 || s_benchmark_frames > 0 || s_script_path != NULL;
 }
 
@@ -207,6 +213,7 @@ static void benchmark_breakdown_reset(void) {
     s_benchmark_sprite0_ticks = 0;
     s_benchmark_ppu_ticks = 0;
     s_benchmark_post_render_ticks = 0;
+    s_benchmark_present_ticks = 0;
 }
 #ifdef NESRECOMP_NET
 static jmp_buf s_netplay_return;
@@ -1134,10 +1141,27 @@ static void benchmark_write_results(Uint64 end_counter) {
         (const uint8_t *)s_framebuf,
         (size_t)g_render_width * 240 * sizeof(uint32_t));
 
+    const char *env_fr = getenv("NESRECOMP_FORCE_RENDER");
+    const char *bench_mode = s_benchmark_sdl ? "sdl_present"
+        : (g_force_full_render || (env_fr && atoi(env_fr))) ? "headless_force_render"
+        : "headless_minimal";
+
     FILE *f = s_benchmark_output ? fopen(s_benchmark_output, "w") : stdout;
     if (!f) f = stdout;
     fprintf(f, "{\n");
     fprintf(f, "  \"build_id\": \"%s\",\n", NESRECOMP_BENCH_BUILD_ID);
+    fprintf(f, "  \"mode\": \"%s\",\n", bench_mode);
+#if !defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS
+    if (s_benchmark_sdl) {
+        const char *vd = SDL_GetCurrentVideoDriver();
+        SDL_RendererInfo ri;
+        memset(&ri, 0, sizeof(ri));
+        const char *rn = (s_renderer && SDL_GetRendererInfo(s_renderer, &ri) == 0 && ri.name)
+            ? ri.name : "unknown";
+        fprintf(f, "  \"sdl_video_driver\": \"%s\",\n", vd ? vd : "unknown");
+        fprintf(f, "  \"sdl_renderer\": \"%s\",\n", rn);
+    }
+#endif
     fprintf(f, "  \"warmup_frames\": %d,\n", s_benchmark_warmup);
     fprintf(f, "  \"measured_frames\": %d,\n", s_benchmark_frames);
     fprintf(f, "  \"elapsed_seconds\": %.9f,\n", elapsed);
@@ -1153,7 +1177,8 @@ static void benchmark_write_results(Uint64 end_counter) {
             s_benchmark_post_nmi_ticks +
             s_benchmark_sprite0_ticks +
             s_benchmark_ppu_ticks +
-            s_benchmark_post_render_ticks;
+            s_benchmark_post_render_ticks +
+            s_benchmark_present_ticks;
         Uint64 callback_other_ticks =
             s_benchmark_callback_ticks > known_callback_ticks
                 ? s_benchmark_callback_ticks - known_callback_ticks : 0;
@@ -1174,12 +1199,38 @@ static void benchmark_write_results(Uint64 end_counter) {
         BENCHMARK_PHASE_JSON("ppu_render", s_benchmark_ppu_ticks, ",");
         BENCHMARK_PHASE_JSON("sprite0_predict", s_benchmark_sprite0_ticks, ",");
         BENCHMARK_PHASE_JSON("post_render", s_benchmark_post_render_ticks, ",");
+        if (s_benchmark_sdl) {
+            BENCHMARK_PHASE_JSON("sdl_present", s_benchmark_present_ticks, ",");
+        }
         BENCHMARK_PHASE_JSON("callback_other", callback_other_ticks, "");
         fprintf(f, "  }\n");
 #undef BENCHMARK_PHASE_JSON
     }
     fprintf(f, "}\n");
     if (s_benchmark_output && f != stdout) fclose(f);
+}
+
+static void benchmark_finish_frame(int benchmark_measure_callback,
+                                   Uint64 benchmark_callback_start) {
+    if ((int)g_frame_count == s_benchmark_warmup) {
+        benchmark_breakdown_reset();
+        s_benchmark_start = SDL_GetPerformanceCounter();
+    }
+
+    if ((int)g_frame_count >= s_benchmark_warmup + s_benchmark_frames) {
+        Uint64 end_counter = SDL_GetPerformanceCounter();
+        if (benchmark_measure_callback)
+            s_benchmark_callback_ticks +=
+                end_counter - benchmark_callback_start;
+        extern int g_nes_expected_exit;
+        g_nes_expected_exit = 1;
+        benchmark_write_results(end_counter);
+        nesrecomp_expect_process_exit();
+        exit(0);
+    }
+    if (benchmark_measure_callback)
+        s_benchmark_callback_ticks +=
+            SDL_GetPerformanceCounter() - benchmark_callback_start;
 }
 
 int __attribute__((weak)) game_compose_zoom_frame(const uint32_t *src, uint32_t *dst, int width, int *out_present_h) {
@@ -1779,7 +1830,7 @@ smoke_skip_input:
         needs_render = 1;
     } else if (s_rb_tick_replay) {
         needs_render = 0;
-    } else if (s_benchmark_frames > 0) {
+    } else if (s_benchmark_frames > 0 && !s_benchmark_sdl) {
         needs_render = 0;
     } else if (s_smoke_frames > 0) {
         needs_render = 0;
@@ -1937,9 +1988,10 @@ smoke_skip_input:
         return; /* skip all SDL rendering/pacing */
     }
 
-    /* Benchmark: use the fully-rendered headless path above, but time only
-     * post-warmup frames and calculate one final CRC outside the timed range. */
-    if (s_benchmark_frames) {
+    /* Headless benchmark: skips SDL upload/present and uses minimal PPU sim
+     * unless NESRECOMP_FORCE_RENDER=1 is set. Times only post-warmup frames
+     * and calculates one final CRC outside the timed range. */
+    if (s_benchmark_frames && !s_benchmark_sdl) {
         int ec = script_check_exit();
         if (ec >= 0) {
             fprintf(stderr,
@@ -1950,26 +2002,8 @@ smoke_skip_input:
         }
 
         g_frame_count++;
-        if ((int)g_frame_count == s_benchmark_warmup) {
-            benchmark_breakdown_reset();
-            s_benchmark_start = SDL_GetPerformanceCounter();
-        }
-
-        if ((int)g_frame_count >=
-            s_benchmark_warmup + s_benchmark_frames) {
-            Uint64 end_counter = SDL_GetPerformanceCounter();
-            if (benchmark_measure_callback)
-                s_benchmark_callback_ticks +=
-                    end_counter - benchmark_callback_start;
-            extern int g_nes_expected_exit;
-            g_nes_expected_exit = 1;
-            benchmark_write_results(end_counter);
-            nesrecomp_expect_process_exit();
-            exit(0);
-        }
-        if (benchmark_measure_callback)
-            s_benchmark_callback_ticks +=
-                SDL_GetPerformanceCounter() - benchmark_callback_start;
+        benchmark_finish_frame(benchmark_measure_callback,
+                               benchmark_callback_start);
         return;
     }
 
@@ -2152,6 +2186,8 @@ smoke_skip_input:
      * In turbo mode, only present every 16th frame to avoid vsync blocking
      * on every SDL_RenderPresent call (~6ms each on a 165Hz monitor). */
     if (!s_rb_tick_replay && (!turbo_active() || (g_frame_count & 15) == 0)) {
+        benchmark_phase_start = benchmark_measure_callback
+            ? SDL_GetPerformanceCounter() : 0;
         /* Present-time palette swap (opt-in, default Raw = passthrough). Raw
          * presents the raw framebuffer untouched => byte-identical to canon. */
         const uint32_t *present = s_framebuf;
@@ -2185,6 +2221,9 @@ smoke_skip_input:
             SDL_RenderCopy(s_renderer, s_texture, &src_rect, NULL);
         }
         SDL_RenderPresent(s_renderer);
+        if (benchmark_measure_callback)
+            s_benchmark_present_ticks +=
+                SDL_GetPerformanceCounter() - benchmark_phase_start;
         if (s_startup_first_frame) {
             startup_timing_mark("first_frame_presented");
             s_startup_first_frame = 0;
@@ -2194,6 +2233,13 @@ smoke_skip_input:
     /* Safe point for a queued geometry change: this frame is presented, the
      * next one has not started rendering. */
     video_apply_pending();
+
+    if (s_benchmark_frames && s_benchmark_sdl) {
+        benchmark_finish_frame(benchmark_measure_callback,
+                               benchmark_callback_start);
+        finish_frame_callback();
+        return;
+    }
 
     if (!s_rb_tick_replay) pace_ntsc_frame();
     finish_frame_callback();
@@ -2314,6 +2360,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--smoke-interval") == 0 && i+1 < argc) s_smoke_interval = atoi(argv[++i]);
         else if (strcmp(argv[i], "--smoke-output")   == 0 && i+1 < argc) s_smoke_output   = argv[++i];
         else if (strcmp(argv[i], "--benchmark") == 0 && i+1 < argc) s_benchmark_frames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--benchmark-sdl") == 0) s_benchmark_sdl = 1;
         else if (strcmp(argv[i], "--benchmark-warmup") == 0 && i+1 < argc) s_benchmark_warmup = atoi(argv[++i]);
         else if (strcmp(argv[i], "--benchmark-output") == 0 && i+1 < argc) s_benchmark_output = argv[++i];
         else if (strcmp(argv[i], "--benchmark-breakdown") == 0) s_benchmark_breakdown = 1;
@@ -2453,6 +2500,17 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         fprintf(stderr, "[Benchmark] frame counts must be non-negative\n");
         exit(2);
     }
+    if (s_benchmark_sdl) {
+#if defined(NESRECOMP_HEADLESS) && NESRECOMP_HEADLESS
+        fprintf(stderr, "[Benchmark] --benchmark-sdl is not supported in the headless build\n");
+        exit(2);
+#else
+        if (s_benchmark_frames <= 0) {
+            fprintf(stderr, "[Benchmark] --benchmark-sdl requires --benchmark <frames>\n");
+            exit(2);
+        }
+#endif
+    }
 
     /* In smoke/benchmark mode, skip all SDL initialization and run headless. */
     if (headless_run_active()) {
@@ -2475,7 +2533,9 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         exit(1);
     }
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER) < 0) {
+    Uint32 sdl_init_flags = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER |
+        (s_benchmark_sdl ? 0 : SDL_INIT_AUDIO);
+    if (SDL_Init(sdl_init_flags) < 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         exit(1);
     }
@@ -2486,8 +2546,10 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     startup_timing_mark("controllers_opened");
 
     /* Open audio device — use SDL_QueueAudio (callback=NULL) to push samples
-     * from the game thread without needing a separate audio thread. */
-    {
+     * from the game thread without needing a separate audio thread.
+     * Skip audio in --benchmark-sdl so video presentation is measured uncapped
+     * without audio device dependency. */
+    if (!s_benchmark_sdl) {
         SDL_AudioSpec want;
         SDL_memset(&want, 0, sizeof(want));
         want.freq     = 44100;
@@ -2562,7 +2624,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,
                 g_nes_config.linear_filter ? "linear" : "nearest");
 
-    Uint32 render_flags = SDL_RENDERER_PRESENTVSYNC |
+    Uint32 render_flags = (s_benchmark_sdl ? 0 : SDL_RENDERER_PRESENTVSYNC) |
         (g_nes_config.renderer == 1 ? SDL_RENDERER_SOFTWARE : SDL_RENDERER_ACCELERATED);
     s_renderer = SDL_CreateRenderer(s_window, -1, render_flags);
     if (!s_renderer) {
@@ -2696,7 +2758,21 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 
     /* Don't force window on top — let the user manage window stacking */
 
-    printf("[Runner] Starting main game loop...\n");
+    if (s_benchmark_sdl) {
+#if !defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS
+        const char *vd = SDL_GetCurrentVideoDriver();
+        SDL_RendererInfo ri;
+        memset(&ri, 0, sizeof(ri));
+        const char *rn = (s_renderer && SDL_GetRendererInfo(s_renderer, &ri) == 0 && ri.name)
+            ? ri.name : "unknown";
+        printf("[Benchmark] SDL present mode: warmup=%d measured=%d driver=%s renderer=%s\n",
+               s_benchmark_warmup, s_benchmark_frames, vd ? vd : "unknown", rn);
+#endif
+        if (s_benchmark_warmup == 0)
+            s_benchmark_start = SDL_GetPerformanceCounter();
+    } else {
+        printf("[Runner] Starting main game loop...\n");
+    }
     fflush(stdout); /* publish buffered startup as a block, not byte by byte */
     startup_timing_mark("game_loop");
 
