@@ -81,6 +81,7 @@ NesConfig g_nes_config = {
     {{0}}, {-1, -1, -1, -1},
     /*no_slowdown*/ 0, /*overclock_pct*/ 100,
     /*smooth_sprites*/ 0, /*wide_actors*/ 0, /*reflections*/ 0,
+    /*underwater_translucency*/ 0,
     /*clean_scrolling*/ 1, /*expand_hud*/ 1, /*margin_style*/ 1,
     /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0,
 };
@@ -97,7 +98,7 @@ void config_set_defaults(NesConfig *c) {
         1, "",
         {{0}}, {-1, -1, -1, -1},
         0, 100,
-        0, 0, 0,
+        0, 0, 0, 0,
         1, 1, 1,
         0, 0,
     };
@@ -109,6 +110,7 @@ void config_set_defaults(NesConfig *c) {
     d.overclock_pct = 100;
     d.wide_actors = 1;
     d.reflections = 0;
+    d.underwater_translucency = 0;
     d.smooth_sprites = 0;
     d.clean_scrolling = 1;
     d.expand_hud = 1;
@@ -203,6 +205,8 @@ void config_load(const char *path) {
         else if (!strcmp(key, "WideActors"))       g_nes_config.wide_actors    = val ? 1 : 0;
         else if (!strcmp(key, "Reflections") || !strcmp(key, "WaterReflections"))
             g_nes_config.reflections = val ? 1 : 0;
+        else if (!strcmp(key, "UnderwaterTranslucency") || !strcmp(key, "WaterTransparency"))
+            g_nes_config.underwater_translucency = val ? 1 : 0;
         else if (!strcmp(key, "CleanScrolling"))   g_nes_config.clean_scrolling = val ? 1 : 0;
         else if (!strcmp(key, "ExpandHud"))        g_nes_config.expand_hud      = val ? 1 : 0;
         else if (!strcmp(key, "MarginStyle")) {
@@ -265,6 +269,7 @@ void config_save(const char *path) {
     fprintf(f, "SmoothSprites = %d\n",    c->smooth_sprites);
     fprintf(f, "WideActors = %d\n",       c->wide_actors);
     fprintf(f, "Reflections = %d\n",      c->reflections);
+    fprintf(f, "UnderwaterTranslucency = %d\n", c->underwater_translucency);
     fprintf(f, "CleanScrolling = %d\n",   c->clean_scrolling);
     fprintf(f, "ExpandHud = %d\n",        c->expand_hud);
     fprintf(f, "MarginStyle = %d\n",      c->margin_style);
