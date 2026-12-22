@@ -2533,11 +2533,36 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         exit(1);
     }
 
+#if defined(__linux__) && !defined(__ANDROID__) && (!defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS)
+    int auto_wayland_hint = 0;
+    {
+        const char *user_vd = getenv("SDL_VIDEODRIVER");
+        const char *wl_disp = getenv("WAYLAND_DISPLAY");
+        if ((!user_vd || !user_vd[0]) && wl_disp && wl_disp[0]) {
+            SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland");
+            auto_wayland_hint = 1;
+        }
+    }
+#endif
     Uint32 sdl_init_flags = SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER |
         (s_benchmark_sdl ? 0 : SDL_INIT_AUDIO);
     if (SDL_Init(sdl_init_flags) < 0) {
-        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
-        exit(1);
+#if defined(__linux__) && !defined(__ANDROID__) && (!defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS)
+        if (auto_wayland_hint) {
+            fprintf(stderr, "[Video] Wayland init failed (%s); falling back to default SDL video driver\n",
+                    SDL_GetError());
+            SDL_Quit();
+            SDL_SetHint(SDL_HINT_VIDEODRIVER, "");
+            if (SDL_Init(sdl_init_flags) < 0) {
+                fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+                exit(1);
+            }
+        } else
+#endif
+        {
+            fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+            exit(1);
+        }
     }
 
     /* Gamepad support (Xbox/PS/Switch/generic via SDL's mapping DB). */
@@ -2628,12 +2653,26 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         (g_nes_config.renderer == 1 ? SDL_RENDERER_SOFTWARE : SDL_RENDERER_ACCELERATED);
     s_renderer = SDL_CreateRenderer(s_window, -1, render_flags);
     if (!s_renderer) {
+        fprintf(stderr, "[Video] SDL_CreateRenderer failed with requested flags (%s); falling back to default flags\n",
+                SDL_GetError());
         s_renderer = SDL_CreateRenderer(s_window, -1, 0);
     }
     if (!s_renderer) {
         fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError());
         exit(1);
     }
+#if !defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS
+    if (!s_benchmark_sdl) {
+        const char *vd = SDL_GetCurrentVideoDriver();
+        SDL_RendererInfo ri;
+        memset(&ri, 0, sizeof(ri));
+        const char *rn = (SDL_GetRendererInfo(s_renderer, &ri) == 0 && ri.name)
+            ? ri.name : "unknown";
+        printf("[Video] driver=%s renderer=%s vsync=%s\n",
+               vd ? vd : "unknown", rn,
+               (ri.flags & SDL_RENDERER_PRESENTVSYNC) ? "on" : "off");
+    }
+#endif
 
     /* Preserve the NES aspect ratio (letterbox instead of stretch) and keep
      * scaling to whole-pixel multiples so every NES pixel stays the same size.
