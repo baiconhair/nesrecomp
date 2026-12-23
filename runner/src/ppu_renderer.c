@@ -500,8 +500,18 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
     }
 }
 
-static float s_smoothstep_24[25];
-static int   s_smoothstep_inited = 0;
+static float    s_smoothstep_24[25];
+static uint16_t s_bit_interleave[256];
+static int      s_smoothstep_inited = 0;
+
+/* 4-pixel opacity lookup table indexed by a 4-bit mask (MSB = leftmost pixel).
+ * Endian-independent so memcpy() writes exact 0/1 bytes on all targets. */
+static const uint8_t s_opq_4[16][4] = {
+    {0,0,0,0}, {0,0,0,1}, {0,0,1,0}, {0,0,1,1},
+    {0,1,0,0}, {0,1,0,1}, {0,1,1,0}, {0,1,1,1},
+    {1,0,0,0}, {1,0,0,1}, {1,0,1,0}, {1,0,1,1},
+    {1,1,0,0}, {1,1,0,1}, {1,1,1,0}, {1,1,1,1},
+};
 
 static void init_smoothstep_lut(void) {
     if (s_smoothstep_inited) return;
@@ -509,7 +519,72 @@ static void init_smoothstep_lut(void) {
         float t = (float)d / 24.0f;
         s_smoothstep_24[d] = t * t * (3.0f - 2.0f * t);
     }
+    for (int b = 0; b < 256; b++) {
+        uint16_t v = 0;
+        for (int k = 0; k < 8; k++) {
+            if ((b >> k) & 1) v |= (uint16_t)(1u << (k * 2));
+        }
+        s_bit_interleave[b] = v;
+    }
     s_smoothstep_inited = 1;
+}
+
+static inline int split_debug_enabled(void) {
+    static int s_split_debug = -1;
+    if (s_split_debug < 0)
+        s_split_debug = (getenv("NESRECOMP_SPLIT_DEBUG") != NULL) ? 1 : 0;
+    return s_split_debug;
+}
+
+static inline void fill_u32_span(uint32_t *dst, int count, uint32_t val) {
+    uint64_t pair = ((uint64_t)val << 32) | (uint64_t)val;
+    int i = 0;
+    for (; i + 4 <= count; i += 4) {
+        memcpy(dst + i,     &pair, 8);
+        memcpy(dst + i + 2, &pair, 8);
+    }
+    for (; i < count; i++) {
+        dst[i] = val;
+    }
+}
+
+static inline void render_bg_span8_fast(uint32_t * restrict dst_fb,
+                                        uint8_t * restrict dst_opq,
+                                        uint32_t * restrict dst_col,
+                                        const uint32_t * restrict colors,
+                                        uint8_t chr_lo, uint8_t chr_hi) {
+    uint8_t opq_mask = (uint8_t)(chr_lo | chr_hi);
+    if (opq_mask == 0) {
+        uint32_t c0 = colors[0];
+        uint64_t pair = ((uint64_t)c0 << 32) | (uint64_t)c0;
+        uint64_t zero = 0;
+        memcpy(dst_fb + 0,  &pair, 8);
+        memcpy(dst_fb + 2,  &pair, 8);
+        memcpy(dst_fb + 4,  &pair, 8);
+        memcpy(dst_fb + 6,  &pair, 8);
+        memcpy(dst_col + 0, &pair, 8);
+        memcpy(dst_col + 2, &pair, 8);
+        memcpy(dst_col + 4, &pair, 8);
+        memcpy(dst_col + 6, &pair, 8);
+        memcpy(dst_opq,     &zero, 8);
+        return;
+    }
+    uint16_t packed = (uint16_t)(s_bit_interleave[chr_lo] |
+                                 (s_bit_interleave[chr_hi] << 1));
+    uint32_t c0 = colors[(packed >> 14) & 3];
+    uint32_t c1 = colors[(packed >> 12) & 3];
+    uint32_t c2 = colors[(packed >> 10) & 3];
+    uint32_t c3 = colors[(packed >>  8) & 3];
+    uint32_t c4 = colors[(packed >>  6) & 3];
+    uint32_t c5 = colors[(packed >>  4) & 3];
+    uint32_t c6 = colors[(packed >>  2) & 3];
+    uint32_t c7 = colors[ packed        & 3];
+    dst_fb[0] = c0; dst_fb[1] = c1; dst_fb[2] = c2; dst_fb[3] = c3;
+    dst_fb[4] = c4; dst_fb[5] = c5; dst_fb[6] = c6; dst_fb[7] = c7;
+    dst_col[0] = c0; dst_col[1] = c1; dst_col[2] = c2; dst_col[3] = c3;
+    dst_col[4] = c4; dst_col[5] = c5; dst_col[6] = c6; dst_col[7] = c7;
+    memcpy(dst_opq,     s_opq_4[opq_mask >> 4], 4);
+    memcpy(dst_opq + 4, s_opq_4[opq_mask & 0x0F], 4);
 }
 
 static void render_frame_native(uint32_t *framebuf, int stride) {
@@ -543,8 +618,7 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
      * frame's scroll splits, mirroring, CHR-bank changes, clipping, and
      * widescreen projection. Post-render replacements can then honor sprite
      * priority without reimplementing a second, subtly different PPU. */
-    if (prepare_bg_opaque_snapshot(g_render_width))
-        memset(s_bg_opaque_snapshot, 0, (size_t)g_render_width * 240u);
+    int snap_prepared = prepare_bg_opaque_snapshot(g_render_width);
 
     /* HD texture pack: per-pixel record of the visible tile, consumed by the
      * upscaler after this pass. Cleared here (not on the disabled-render early
@@ -598,29 +672,43 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
 
     /* Universal background color */
     uint32_t bg = g_nes_palette[g_ppu_pal[0] & 0x3F];
-    if (g_widescreen_left || g_widescreen_right) {
-        /* Pillarbox: pixels outside the effective span render black. */
-        for (int sy = 0; sy < 240; sy++) {
-            uint32_t *row = framebuf + (size_t)sy * stride;
-            for (int i = 0; i < g_render_width; i++) row[i] = 0xFF000000u;
+    /* When BG rendering is enabled and the active BG span covers every pixel
+     * of [0, g_render_width) x [0, 240), the BG pass below unconditionally
+     * overwrites every entry of framebuf, s_bg_opaque_snapshot, and
+     * s_bg_color_snapshot — so the pre-BG clear/fill/memcpy passes are dead. */
+    int bg_covers_all = ((g_ppumask & 0x08) != 0) &&
+                        (ws_eff_l == g_widescreen_left) &&
+                        (ws_eff_r == g_widescreen_right) &&
+                        (g_widescreen_left >= 0) &&
+                        (g_widescreen_right >= 0) &&
+                        (256 + ws_eff_l + ws_eff_r == g_render_width);
+    if (!bg_covers_all) {
+        if (snap_prepared)
+            memset(s_bg_opaque_snapshot, 0, (size_t)g_render_width * 240u);
+        if (g_widescreen_left || g_widescreen_right) {
+            /* Pillarbox: pixels outside the effective span render black. */
+            for (int sy = 0; sy < 240; sy++) {
+                uint32_t *row = framebuf + (size_t)sy * stride;
+                fill_u32_span(row, g_render_width, 0xFF000000u);
+            }
+            int span_x0 = g_widescreen_left - ws_eff_l;
+            int span_w  = 256 + ws_eff_l + ws_eff_r;
+            for (int sy = 0; sy < 240; sy++) {
+                uint32_t *row = framebuf + (size_t)sy * stride + span_x0;
+                fill_u32_span(row, span_w, bg);
+            }
+        } else {
+            for (int sy = 0; sy < 240; sy++) {
+                uint32_t *row = framebuf + (size_t)sy * stride;
+                fill_u32_span(row, 256, bg);
+            }
         }
-        int span_x0 = g_widescreen_left - ws_eff_l;
-        int span_w  = 256 + ws_eff_l + ws_eff_r;
-        for (int sy = 0; sy < 240; sy++) {
-            uint32_t *row = framebuf + (size_t)sy * stride + span_x0;
-            for (int i = 0; i < span_w; i++) row[i] = bg;
-        }
-    } else {
-        for (int sy = 0; sy < 240; sy++) {
-            uint32_t *row = framebuf + (size_t)sy * stride;
-            for (int i = 0; i < 256; i++) row[i] = bg;
-        }
-    }
-    if (s_bg_opaque_width == g_render_width && s_bg_color_snapshot) {
-        for (int sy = 0; sy < 240; sy++) {
-            memcpy(s_bg_color_snapshot + (size_t)sy * g_render_width,
-                   framebuf + (size_t)sy * stride,
-                   (size_t)g_render_width * sizeof(uint32_t));
+        if (s_bg_opaque_width == g_render_width && s_bg_color_snapshot) {
+            for (int sy = 0; sy < 240; sy++) {
+                memcpy(s_bg_color_snapshot + (size_t)sy * g_render_width,
+                       framebuf + (size_t)sy * stride,
+                       (size_t)g_render_width * sizeof(uint32_t));
+            }
         }
     }
 
@@ -709,7 +797,7 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
         }
 
         /* DEBUG (env-gated): per-frame PPU state, for localizing render bugs. */
-        if (getenv("NESRECOMP_SPLIT_DEBUG")) {
+        if (split_debug_enabled()) {
             int spr_on = 0;
             for (int s = 0; s < 64; s++) if (g_ppu_oam[s*4] < 0xEF) spr_on++;
             fprintf(stderr,
@@ -744,6 +832,17 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
          * Only reset when scroll_y or nt_bit actually changes (IRQ case),
          * NOT on sprite-0 HUD/game transitions where Y stays the same. */
         int abs_nt_y = -1;
+
+        /* Frame-invariant geometry & snapshot flags cached in locals so the
+         * inner BG pixel loop avoids aliasing-driven global reloads. */
+        const int rw = g_render_width;
+        const int ws_l = g_widescreen_left;
+        const int snap_ok = (s_bg_opaque_width == rw &&
+                             s_bg_opaque_snapshot != NULL &&
+                             s_bg_color_snapshot != NULL);
+        const int fb_in_bounds = (ws_l - ws_eff_l >= 0) &&
+                                 (256 + ws_eff_r + ws_l <= rw);
+        const int fast_bg_ok = snap_ok && fb_in_bounds && (g_hp == NULL);
 
         /* Pre-render line (-1): the MMC3 A12 clock fires here too on hardware
          * (the counter clocks scanlines -1..239 = 241/frame). Clock it BEFORE
@@ -878,9 +977,32 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
                 }
             }
 
+            int phys_nt_col[2];
+            switch (mirroring) {
+                case 0:  phys_nt_col[0] = 0;      phys_nt_col[1] = 0;      break; /* one-screen lower */
+                case 1:  phys_nt_col[0] = 1;      phys_nt_col[1] = 1;      break; /* one-screen upper */
+                case 2:  phys_nt_col[0] = 0;      phys_nt_col[1] = 1;      break; /* vertical */
+                case 3:  phys_nt_col[0] = nt_row; phys_nt_col[1] = nt_row; break; /* horizontal */
+                default: phys_nt_col[0] = 0;      phys_nt_col[1] = 1;      break;
+            }
+            const uint8_t *nt_tiles_row[2] = {
+                g_ppu_nt + ((phys_nt_col[0] * 0x400 + local_ty * 32) & 0x0FFF),
+                g_ppu_nt + ((phys_nt_col[1] * 0x400 + local_ty * 32) & 0x0FFF),
+            };
+            const uint8_t *nt_attrs_row[2] = {
+                g_ppu_nt + ((phys_nt_col[0] * 0x400 + 0x3C0 + (local_ty >> 2) * 8) & 0x0FFF),
+                g_ppu_nt + ((phys_nt_col[1] * 0x400 + 0x3C0 + (local_ty >> 2) * 8) & 0x0FFF),
+            };
+            const int attr_shift_y = ((local_ty >> 1) & 1) << 2;
+            const int bg_clip_left = !(g_ppumask & 0x02);
+
             int sx = -ws_eff_l;
             int sx_end = 256 + ws_eff_r;
             uint32_t *frame_row = framebuf + (size_t)sy * stride;
+            uint8_t  *bg_opq_row = snap_ok ? (s_bg_opaque_snapshot + (size_t)sy * rw) : NULL;
+            uint32_t *bg_col_row = snap_ok ? (s_bg_color_snapshot  + (size_t)sy * rw) : NULL;
+            HdPixel  *hp_row     = g_hp    ? (g_hp + (size_t)sy * rw) : NULL;
+
             while (sx < sx_end) {
                 int nt_x = (origin_x + sx) & 0x1FF;  /* 9-bit wrap */
                 int pixel_col = nt_x & 7;
@@ -891,80 +1013,78 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
                 int nt_col   = tile_x >> 5;
                 int local_tx = tile_x & 31;
 
-                /* Resolve virtual NT to physical NT using cached mirroring mode */
-                int virt_nt = nt_row * 2 + nt_col;
-                int phys_nt;
-                switch (mirroring) {
-                    case 0:  phys_nt = 0;            break; /* one-screen lower */
-                    case 1:  phys_nt = 1;            break; /* one-screen upper */
-                    case 2:  phys_nt = virt_nt & 1;  break; /* vertical */
-                    case 3:  phys_nt = virt_nt >> 1; break; /* horizontal */
-                    default: phys_nt = virt_nt & 1;  break;
-                }
-                int nt_off = phys_nt * 0x400;
-
-                uint8_t tile_id =
-                    g_ppu_nt[(nt_off + local_ty * 32 + local_tx) & 0x0FFF];
-                int attr_bx = local_tx >> 2;
-                int attr_by = local_ty >> 2;
-                uint8_t attr =
-                    g_ppu_nt[(nt_off + 0x3C0 + attr_by * 8 + attr_bx) & 0x0FFF];
-                int sub_x = (local_tx >> 1) & 1;
-                int sub_y = (local_ty >> 1) & 1;
-                int pal_base =
-                    (attr >> ((sub_y * 2 + sub_x) * 2)) & 0x03;
+                uint8_t tile_id = nt_tiles_row[nt_col][local_tx];
+                uint8_t attr = nt_attrs_row[nt_col][local_tx >> 2];
+                int pal_base = (attr >> (attr_shift_y | (local_tx & 2))) & 0x03;
 
                 int chr_off = chr_base + tile_id * 16 + tile_row;
                 uint8_t chr_lo = bg_chr_src[chr_off];
                 uint8_t chr_hi = bg_chr_src[chr_off + 8];
                 const uint32_t *colors = bg_palettes[pal_base];
 
-                for (int i = 0; i < span; i++) {
-                    int tile_pixel = pixel_col + i;
-                    int bit = 7 - tile_pixel;
-                    int color_idx = ((chr_lo >> bit) & 1) |
-                                    (((chr_hi >> bit) & 1) << 1);
-                    int screen_x = sx + i;
-                    int fb_x = screen_x + g_widescreen_left;
+                int fb_x0 = sx + ws_l;
+                int span_needs_clip = bg_clip_left && sx < 8 && sx + span > 0;
 
-                    /* PPUMASK bit 1: clip leftmost 8 BG pixels to background */
-                    if (screen_x >= 0 && screen_x < 8 &&
-                        !(g_ppumask & 0x02)) {
-                        frame_row[fb_x] = bg;
-                        if (s_bg_opaque_width == g_render_width &&
-                            fb_x >= 0 && fb_x < g_render_width) {
-                            size_t off = (size_t)sy * g_render_width + fb_x;
-                            s_bg_opaque_snapshot[off] = 0;
-                            s_bg_color_snapshot[off] = bg;
-                        }
-                    } else {
+                if (fast_bg_ok && span == 8 && !span_needs_clip) {
+                    render_bg_span8_fast(frame_row + fb_x0,
+                                         bg_opq_row + fb_x0,
+                                         bg_col_row + fb_x0,
+                                         colors, chr_lo, chr_hi);
+                } else if (fast_bg_ok && !span_needs_clip) {
+                    uint32_t *dst_fb  = frame_row  + fb_x0;
+                    uint8_t  *dst_opq = bg_opq_row + fb_x0;
+                    uint32_t *dst_col = bg_col_row + fb_x0;
+                    int shift = 7 - pixel_col;
+                    for (int i = 0; i < span; i++, shift--) {
+                        int color_idx = ((chr_lo >> shift) & 1) |
+                                        (((chr_hi >> shift) & 1) << 1);
                         uint32_t bgc = colors[color_idx];
-                        frame_row[fb_x] = bgc;
-                        if (s_bg_opaque_width == g_render_width &&
-                            fb_x >= 0 && fb_x < g_render_width) {
-                            size_t off = (size_t)sy * g_render_width + fb_x;
-                            s_bg_opaque_snapshot[off] = color_idx != 0;
-                            s_bg_color_snapshot[off] = bgc;
-                        }
-                        if (g_hp && fb_x >= 0 && fb_x < g_render_width) {
-                            HdPixel *hp =
-                                &g_hp[(size_t)sy * g_render_width + fb_x];
-                            hp->bg_has   = 1;
-                            hp->bg_index =
-                                (int32_t)((chr_base >> 4) + tile_id);
-                            hp->bg_t16 =
-                                &bg_chr_src[chr_base + tile_id * 16];
-                            hp->bg_p0 = g_ppu_pal[0] & 0x3F;
-                            hp->bg_p1 =
-                                g_ppu_pal[(pal_base * 4 + 1) & 0x1F] & 0x3F;
-                            hp->bg_p2 =
-                                g_ppu_pal[(pal_base * 4 + 2) & 0x1F] & 0x3F;
-                            hp->bg_p3 =
-                                g_ppu_pal[(pal_base * 4 + 3) & 0x1F] & 0x3F;
-                            hp->bg_ox = (uint8_t)tile_pixel;
-                            hp->bg_oy = (uint8_t)tile_row;
-                            hp->bg_argb = bgc;
-                            hp->backdrop = bg;
+                        dst_fb[i]  = bgc;
+                        dst_opq[i] = (uint8_t)(color_idx != 0);
+                        dst_col[i] = bgc;
+                    }
+                } else {
+                    for (int i = 0; i < span; i++) {
+                        int tile_pixel = pixel_col + i;
+                        int bit = 7 - tile_pixel;
+                        int color_idx = ((chr_lo >> bit) & 1) |
+                                        (((chr_hi >> bit) & 1) << 1);
+                        int screen_x = sx + i;
+                        int fb_x = fb_x0 + i;
+
+                        /* PPUMASK bit 1: clip leftmost 8 BG pixels to background */
+                        if (screen_x >= 0 && screen_x < 8 && bg_clip_left) {
+                            frame_row[fb_x] = bg;
+                            if (snap_ok && fb_x >= 0 && fb_x < rw) {
+                                bg_opq_row[fb_x] = 0;
+                                bg_col_row[fb_x] = bg;
+                            }
+                        } else {
+                            uint32_t bgc = colors[color_idx];
+                            frame_row[fb_x] = bgc;
+                            if (snap_ok && fb_x >= 0 && fb_x < rw) {
+                                bg_opq_row[fb_x] = (uint8_t)(color_idx != 0);
+                                bg_col_row[fb_x] = bgc;
+                            }
+                            if (hp_row && fb_x >= 0 && fb_x < rw) {
+                                HdPixel *hp = &hp_row[fb_x];
+                                hp->bg_has   = 1;
+                                hp->bg_index =
+                                    (int32_t)((chr_base >> 4) + tile_id);
+                                hp->bg_t16 =
+                                    &bg_chr_src[chr_base + tile_id * 16];
+                                hp->bg_p0 = g_ppu_pal[0] & 0x3F;
+                                hp->bg_p1 =
+                                    g_ppu_pal[(pal_base * 4 + 1) & 0x1F] & 0x3F;
+                                hp->bg_p2 =
+                                    g_ppu_pal[(pal_base * 4 + 2) & 0x1F] & 0x3F;
+                                hp->bg_p3 =
+                                    g_ppu_pal[(pal_base * 4 + 3) & 0x1F] & 0x3F;
+                                hp->bg_ox = (uint8_t)tile_pixel;
+                                hp->bg_oy = (uint8_t)tile_row;
+                                hp->bg_argb = bgc;
+                                hp->backdrop = bg;
+                            }
                         }
                     }
                 }
@@ -996,7 +1116,7 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
             service_mmc3_scanline_irq(sy);
         }
 
-        if (getenv("NESRECOMP_SPLIT_DEBUG")) {
+        if (split_debug_enabled()) {
             fprintf(stderr,
                 "[irq] F=%llu fired=%d sl=%d ctrl_before=%02X ctrl_after=%02X "
                 "scroll_after=%d,%d post_row_ctrl=%02X post_chr=%04X "
@@ -1354,7 +1474,27 @@ void ppu_render_frame(uint32_t *framebuf) {
     int save_el = g_ws_eff_left, save_er = g_ws_eff_right;
     g_render_width = 256; g_widescreen_left = 0; g_widescreen_right = 0;
     g_ws_eff_left = -1;   g_ws_eff_right = -1;
-    for (int i = 0; i < save_w * 240; i++) framebuf[i] = 0xFF000000u;
+    if (!(g_ppumask & 0x18)) {
+        /* Rendering disabled: render_frame_native() returns early without
+         * repainting the center, so keep the exact full-buffer black clear. */
+        fill_u32_span(framebuf, save_w * 240, 0xFF000000u);
+    } else {
+        /* render_frame_native() unconditionally paints [save_l, save_l + 256)
+         * across all 240 scanlines; pre-clear only the lateral margins black
+         * so the NesCustomRenderFn contract (nes_runtime.h) holds identically. */
+        int left_end = save_l;
+        if (left_end < 0) left_end = 0;
+        if (left_end > save_w) left_end = save_w;
+        int right_start = save_l + 256;
+        if (right_start < left_end) right_start = left_end;
+        if (right_start > save_w) right_start = save_w;
+        int right_w = save_w - right_start;
+        for (int sy = 0; sy < 240; sy++) {
+            uint32_t *row = framebuf + (size_t)sy * save_w;
+            if (left_end > 0) fill_u32_span(row, left_end, 0xFF000000u);
+            if (right_w  > 0) fill_u32_span(row + right_start, right_w, 0xFF000000u);
+        }
+    }
     render_frame_native(framebuf + save_l, save_w);
     g_render_width = save_w; g_widescreen_left = save_l; g_widescreen_right = save_r;
     g_ws_eff_left = save_el; g_ws_eff_right = save_er;
