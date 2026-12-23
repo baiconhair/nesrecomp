@@ -80,6 +80,11 @@ void save_ram_tick(void);
 /* Force an immediate dirty-checked flush (used on exit and by import/clear). */
 void save_ram_flush(void);
 
+/* Force an immediate write of g_sram to s_path even if it currently matches
+ * the in-memory snapshot (used after Undo restores SRAM that savestate_load()
+ * synced into the snapshot). */
+int save_ram_force_flush(void);
+
 /*
  * Bind the save-file path for UI use WITHOUT activating runtime persistence.
  * The pre-boot launcher calls this so its SAVES panel (path/exists/size/import/
@@ -108,6 +113,13 @@ long save_ram_size(void);
  * src_path into place, and reload it into g_sram. Returns 1 on success.
  */
 int save_ram_import(const char *src_path);
+
+/*
+ * Write `len` bytes from `data` to <s_path>.bak without touching s_path or
+ * g_sram. Used before a savestate load overwrites in-memory SRAM so even
+ * unsaved dirty progress is recoverable. Returns 1 on success.
+ */
+int save_ram_backup_bytes(const void *data, size_t len);
 
 /*
  * Clear the save: back up the existing .srm to <path>.bak, delete it, and reset

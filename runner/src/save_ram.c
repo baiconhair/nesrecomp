@@ -87,11 +87,19 @@ static int read_file_into(const char *path, uint8_t *dst, size_t len) {
     return n > 0;
 }
 
+static int replace_file_atomic(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 1 : 0;
+#else
+    return rename(src, dst) == 0 ? 1 : 0;
+#endif
+}
+
 static int write_bytes(const char *path, const uint8_t *src, size_t len) {
     FILE *f = fopen(path, "wb");
     if (!f) return 0;
     size_t n = fwrite(src, 1, len, f);
-    fclose(f);
+    if (fclose(f) != 0) return 0;
     return n == len;
 }
 
@@ -269,6 +277,46 @@ int save_ram_import(const char *src_path) {
     if (read_file_into(s_path, g_sram, SRAM_LEN))
         save_ram_sync_snapshot();
     printf("[SRAM] Imported %s\n", src_path);
+    return 1;
+}
+
+int save_ram_force_flush(void) {
+    if (!s_active) return 0;
+    char tmp[1108];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", s_path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
+    if (!write_bytes(tmp, g_sram, SRAM_LEN)) {
+        remove(tmp);
+        fprintf(stderr, "[SRAM] Failed to write %s\n", tmp);
+        return 0;
+    }
+    if (!replace_file_atomic(tmp, s_path)) {
+        remove(tmp);
+        fprintf(stderr, "[SRAM] Failed to replace %s\n", s_path);
+        return 0;
+    }
+    save_ram_sync_snapshot();
+    printf("[SRAM] Force-saved %s\n", s_path);
+    return 1;
+}
+
+int save_ram_backup_bytes(const void *data, size_t len) {
+    if (!s_active || !s_bound || !data || len != SRAM_LEN) return 0;
+    char bak[1100], tmp[1108];
+    backup_path(bak, sizeof(bak));
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", bak);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
+    if (!write_bytes(tmp, (const uint8_t *)data, len)) {
+        remove(tmp);
+        fprintf(stderr, "[SRAM] Failed to write backup %s\n", tmp);
+        return 0;
+    }
+    if (!replace_file_atomic(tmp, bak)) {
+        remove(tmp);
+        fprintf(stderr, "[SRAM] Failed to replace backup %s\n", bak);
+        return 0;
+    }
+    printf("[SRAM] Backed up %s\n", bak);
     return 1;
 }
 
