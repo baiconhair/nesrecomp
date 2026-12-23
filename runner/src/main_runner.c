@@ -17,6 +17,10 @@
 #include <setjmp.h>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <direct.h>
 #define runner_mkdir(path) _mkdir(path)
 #else
@@ -25,6 +29,7 @@
 #endif
 
 #include <SDL.h>
+#include <stdatomic.h>
 #include "startup_timing.h"
 #include "nes_runtime.h"
 #include "input_script.h"
@@ -102,6 +107,241 @@ static int savestate_slot_from_scancode(SDL_Scancode scancode) {
 
 static void savestate_slot_path(int slot, char *out, size_t out_len) {
     snprintf(out, out_len, "%s/slot%02d.sav", s_savestate_dir, slot);
+}
+
+#define SAVESTATE_UNDO_KEEP       3
+#define SAVESTATE_UNDO_WINDOW_MS  30000ULL
+#define SAVESTATE_UNDO_HOLD_MS    1200ULL
+#define SAVESTATE_MAX_FILE_BYTES  (64L * 1024L * 1024L)
+
+static int savestate_replace_file(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 1 : 0;
+#else
+    return rename(src, dst) == 0 ? 1 : 0;
+#endif
+}
+
+static int savestate_file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    fclose(f);
+    return 1;
+}
+
+static atomic_int             s_undo_has_backup   = 0;
+static atomic_uint_least64_t  s_undo_deadline_ms  = 0;
+static int                    s_undo_hold_active  = 0;
+static uint64_t               s_undo_hold_start_ms = 0;
+
+/* Desktop OSD toast (skipped on Android and headless runs). */
+static char     s_osd_msg[96]     = "";
+static uint64_t s_osd_deadline_ms = 0;
+
+static int savestate_undo_path(int idx, char *out, size_t out_len) {
+    int n = snprintf(out, out_len, "%s/undo_%d.sav", s_savestate_dir, idx);
+    return (n > 0 && (size_t)n < out_len) ? 1 : 0;
+}
+
+static void osd_toast_show(const char *msg, uint32_t duration_ms) {
+#ifdef __ANDROID__
+    (void)msg; (void)duration_ms;
+#else
+    if (!msg) return;
+    snprintf(s_osd_msg, sizeof(s_osd_msg), "%s", msg);
+    s_osd_deadline_ms = SDL_GetTicks64() + (uint64_t)duration_ms;
+#endif
+}
+
+static int savestate_write_undo_backup(const uint8_t *buf, size_t len) {
+    char tmp_path[1100];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s/undo_1.sav.tmp", s_savestate_dir);
+    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return 0;
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        fprintf(stderr, "[SaveState] Cannot open undo temp file: %s\n", tmp_path);
+        return 0;
+    }
+    int write_ok = (fwrite(buf, 1, len, f) == len);
+    int close_ok = (fclose(f) == 0);
+    if (!write_ok || !close_ok) {
+        fprintf(stderr, "[SaveState] Failed to write undo temp file: %s\n", tmp_path);
+        remove(tmp_path);
+        return 0;
+    }
+
+    char src[1100], dst[1100];
+    for (int i = SAVESTATE_UNDO_KEEP; i >= 2; i--) {
+        if (!savestate_undo_path(i - 1, src, sizeof(src)) ||
+            !savestate_undo_path(i, dst, sizeof(dst))) {
+            remove(tmp_path);
+            return 0;
+        }
+        if (savestate_file_exists(src)) {
+            if (!savestate_replace_file(src, dst)) {
+                fprintf(stderr, "[SaveState] Failed to rotate undo backup %s -> %s\n", src, dst);
+            }
+        }
+    }
+    if (!savestate_undo_path(1, dst, sizeof(dst))) {
+        remove(tmp_path);
+        return 0;
+    }
+    if (!savestate_replace_file(tmp_path, dst)) {
+        fprintf(stderr, "[SaveState] Failed to move undo backup into place: %s\n", dst);
+        remove(tmp_path);
+        return 0;
+    }
+    return 1;
+}
+
+static int savestate_load_slot_safe(int slot, int is_hotkey) {
+    char path[1100];
+    char msg[96];
+    savestate_slot_path(slot, path, sizeof(path));
+
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        snprintf(msg, sizeof(msg), "Slot %d is empty", slot);
+        osd_toast_show(msg, 3000);
+        fprintf(stderr, "[SaveState] Cannot open: %s\n", path);
+        return 0;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+        osd_toast_show(msg, 3000);
+        return 0;
+    }
+    long fsz = ftell(f);
+    if (fsz <= 0 || fsz > SAVESTATE_MAX_FILE_BYTES || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        snprintf(msg, sizeof(msg), fsz <= 0 ? "Slot %d is empty" : "Load failed (Slot %d)", slot);
+        osd_toast_show(msg, 3000);
+        return 0;
+    }
+    size_t load_size = (size_t)fsz;
+    uint8_t *load_buf = (uint8_t *)malloc(load_size);
+    if (!load_buf) {
+        fclose(f);
+        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+        osd_toast_show(msg, 3000);
+        return 0;
+    }
+    if (fread(load_buf, 1, load_size, f) != load_size) {
+        fclose(f);
+        free(load_buf);
+        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+        osd_toast_show(msg, 3000);
+        fprintf(stderr, "[SaveState] Truncated data in %s\n", path);
+        return 0;
+    }
+    fclose(f);
+
+    /* Snapshot current state and live SRAM before touching the machine. */
+    size_t pre_cap = 64u * 1024u;
+    uint8_t *pre_buf = (uint8_t *)malloc(pre_cap);
+    size_t pre_need = 0;
+    size_t pre_len = pre_buf ? savestate_serialize_ex(pre_buf, pre_cap, &pre_need) : 0;
+    if (!pre_len && pre_need > pre_cap) {
+        uint8_t *nb = (uint8_t *)realloc(pre_buf, pre_need);
+        if (nb) {
+            pre_buf = nb;
+            pre_cap = pre_need;
+            pre_len = savestate_serialize_ex(pre_buf, pre_cap, &pre_need);
+        }
+    }
+    if (!pre_buf || !pre_len) {
+        free(pre_buf);
+        free(load_buf);
+        snprintf(msg, sizeof(msg), "Load failed (backup error)");
+        osd_toast_show(msg, 3000);
+        fprintf(stderr, "[SaveState] Aborting load of %s: failed to snapshot current state\n", path);
+        return 0;
+    }
+
+    uint8_t pre_sram[0x2000];
+    memcpy(pre_sram, g_sram, sizeof(pre_sram));
+    uint64_t load_frame = g_frame_count;
+
+    int ok = savestate_deserialize(load_buf, load_size, 0);
+    free(load_buf);
+    if (!ok) {
+        free(pre_buf);
+        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+        osd_toast_show(msg, 3000);
+        fprintf(stderr, "[SaveState] Load of %s rejected\n", path);
+        return 0;
+    }
+
+    int backup_ok = savestate_write_undo_backup(pre_buf, pre_len);
+    free(pre_buf);
+    int sram_bak_failed = 0;
+    if (memcmp(pre_sram, g_sram, sizeof(pre_sram)) != 0) {
+        if (save_ram_active() && !save_ram_backup_bytes(pre_sram, sizeof(pre_sram))) {
+            sram_bak_failed = 1;
+        }
+    }
+
+    s_undo_hold_active = 0;
+    if (backup_ok) {
+        atomic_store(&s_undo_deadline_ms, SDL_GetTicks64() + SAVESTATE_UNDO_WINDOW_MS);
+        atomic_store(&s_undo_has_backup, 1);
+    } else {
+        atomic_store(&s_undo_has_backup, 0);
+        atomic_store(&s_undo_deadline_ms, 0);
+    }
+
+    printf("[SaveState] Loaded from %s (frame %llu)\n", path,
+           (unsigned long long)g_frame_count);
+
+    if (is_hotkey) {
+        record_loadstate(load_frame, path);
+        record_sync_frame(g_frame_count); /* restored frame baseline */
+    }
+    if (backup_ok && !sram_bak_failed) {
+        snprintf(msg, sizeof(msg), "Loaded Slot %d - Ctrl+Z undo", slot);
+        osd_toast_show(msg, 4000);
+    } else if (!backup_ok) {
+        snprintf(msg, sizeof(msg), "Loaded Slot %d (no undo)", slot);
+        osd_toast_show(msg, 4000);
+    } else {
+        snprintf(msg, sizeof(msg), "Loaded Slot %d (no srm bak)", slot);
+        osd_toast_show(msg, 4000);
+    }
+    return 1;
+}
+
+static int savestate_undo_execute(void) {
+    char undo_path[1100];
+    s_undo_hold_active = 0;
+    if (!savestate_undo_path(1, undo_path, sizeof(undo_path))) return 0;
+
+    if (!savestate_file_exists(undo_path)) {
+        atomic_store(&s_undo_has_backup, 0);
+        atomic_store(&s_undo_deadline_ms, 0);
+        osd_toast_show("Undo backup missing", 3000);
+        return 0;
+    }
+
+    uint8_t pre_undo_sram[0x2000];
+    memcpy(pre_undo_sram, g_sram, sizeof(pre_undo_sram));
+
+    if (!savestate_load(undo_path)) {
+        osd_toast_show("Undo failed", 3000);
+        return 0;
+    }
+
+    atomic_store(&s_undo_has_backup, 0);
+    atomic_store(&s_undo_deadline_ms, 0);
+
+    if (memcmp(g_sram, pre_undo_sram, sizeof(pre_undo_sram)) != 0) {
+        save_ram_force_flush();
+    }
+    record_sync_frame(g_frame_count);
+    osd_toast_show("Undid load state", 3000);
+    return 1;
 }
 
 /* ---- Smoke test mode (--smoke N) ---- */
@@ -783,6 +1023,72 @@ static void watch_draw_str(int x, int y, const char *str, int sc, uint8_t r, uin
         watch_draw_char(x, y, *str, sc, r, g, b);
 }
 
+static void osd_toast_render(SDL_Renderer *renderer) {
+#ifdef __ANDROID__
+    (void)renderer;
+#else
+    if (!renderer || headless_run_active() || s_osd_msg[0] == '\0') return;
+    uint64_t now = SDL_GetTicks64();
+    if (now >= s_osd_deadline_ms && !s_undo_hold_active) {
+        s_osd_msg[0] = '\0';
+        return;
+    }
+
+    size_t len = strlen(s_osd_msg);
+    if (len == 0) return;
+
+    const int pad_x = 4;
+    const int pad_y = 3;
+    const int box_x = 6;
+    const int box_y = 6;
+    const int box_w = (int)len * 8 + pad_x * 2;
+    const int box_h = 8 + pad_y * 2;
+
+    uint8_t prev_r = 0, prev_g = 0, prev_b = 0, prev_a = 255;
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawColor(renderer, &prev_r, &prev_g, &prev_b, &prev_a);
+    SDL_GetRenderDrawBlendMode(renderer, &prev_blend);
+
+    SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+    SDL_SetRenderDrawColor(renderer, 0, 0, 0, 200);
+    SDL_Rect bg = { box_x, box_y, box_w, box_h };
+    SDL_RenderFillRect(renderer, &bg);
+    SDL_SetRenderDrawColor(renderer, 255, 255, 255, 110);
+    SDL_RenderDrawRect(renderer, &bg);
+
+    /* Hold progress indicator when confirming an expired Ctrl+Z undo. */
+    if (s_undo_hold_active && now >= s_undo_hold_start_ms) {
+        uint64_t elapsed = now - s_undo_hold_start_ms;
+        int fill_w = (int)((elapsed * (uint64_t)(box_w - 2)) / SAVESTATE_UNDO_HOLD_MS);
+        if (fill_w > box_w - 2) fill_w = box_w - 2;
+        if (fill_w > 0) {
+            SDL_SetRenderDrawColor(renderer, 251, 191, 36, 220);
+            SDL_Rect bar = { box_x + 1, box_y + box_h - 2, fill_w, 1 };
+            SDL_RenderFillRect(renderer, &bar);
+        }
+    }
+
+    SDL_SetRenderDrawColor(renderer, 255, 255, 255, 255);
+    int tx = box_x + pad_x;
+    int ty = box_y + pad_y;
+    for (size_t i = 0; i < len; i++, tx += 8) {
+        unsigned char uc = (unsigned char)s_osd_msg[i];
+        if (uc < 0x20 || uc > 0x7F) uc = '?';
+        const uint8_t *glyph = s_font8[uc - 0x20];
+        for (int gy = 0; gy < 8; gy++) {
+            for (int gx = 0; gx < 8; gx++) {
+                if (glyph[gy] & (1 << gx)) {
+                    SDL_Rect px = { tx + gx, ty + gy, 1, 1 };
+                    SDL_RenderFillRect(renderer, &px);
+                }
+            }
+        }
+    }
+    SDL_SetRenderDrawColor(renderer, prev_r, prev_g, prev_b, prev_a);
+    SDL_SetRenderDrawBlendMode(renderer, prev_blend);
+#endif
+}
+
 static void watch_render_frame(void) {
     if (!s_watch_window || !s_watch_renderer || s_watch_count == 0) return;
 
@@ -1344,14 +1650,36 @@ void nes_vblank_callback(void) {
 #endif
             ) {
                 char path[1200];
+                char msg[64];
                 savestate_slot_path(slot, path, sizeof(path));
                 if (ev.key.keysym.mod & KMOD_SHIFT) {
-                    savestate_save(path);
+                    if (savestate_save(path)) {
+                        snprintf(msg, sizeof(msg), "Saved Slot %d", slot);
+                    } else {
+                        snprintf(msg, sizeof(msg), "Save failed (Slot %d)", slot);
+                    }
+                    osd_toast_show(msg, 3000);
                 } else {
-                    uint64_t load_frame = g_frame_count;
-                    if (savestate_load(path)) {
-                        record_loadstate(load_frame, path);
-                        record_sync_frame(g_frame_count); /* restored frame baseline */
+                    savestate_load_slot_safe(slot, 1);
+                }
+            }
+            if (ev.key.keysym.scancode == SDL_SCANCODE_Z &&
+                (ev.key.keysym.mod & KMOD_CTRL) &&
+                !(ev.key.keysym.mod & KMOD_SHIFT) &&
+#ifdef NESRECOMP_NET
+                !nes_netplay_active()
+#else
+                1
+#endif
+            ) {
+                if (atomic_load(&s_undo_has_backup)) {
+                    uint64_t now = SDL_GetTicks64();
+                    if (now <= atomic_load(&s_undo_deadline_ms)) {
+                        savestate_undo_execute();
+                    } else {
+                        s_undo_hold_active = 1;
+                        s_undo_hold_start_ms = now;
+                        osd_toast_show("Undo expired - hold Ctrl+Z", 2000);
                     }
                 }
             }
@@ -1395,7 +1723,32 @@ void nes_vblank_callback(void) {
         /* P1 may use keyboard (1), gamepad (2), or both simultaneously (3).
          * P2 is an explicitly assigned gamepad (or a netplay peer). */
         int s1 = g_nes_config.player_src[0], s2 = g_nes_config.player_src[1];
-        uint8_t btn = (uint8_t)(((s1 & 1) ? keybinds_read_player(keys, 1) : 0) |
+        uint8_t p1_kbd = (s1 & 1) ? keybinds_read_player(keys, 1) : 0;
+        if ((SDL_GetModState() & KMOD_CTRL) && keys[SDL_SCANCODE_Z]) {
+            const PlayerBinds *pb = &keybinds_get()->p1;
+            if (pb->a      == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x80;
+            if (pb->b      == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x40;
+            if (pb->select == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x20;
+            if (pb->start  == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x10;
+            if (pb->up     == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x08;
+            if (pb->down   == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x04;
+            if (pb->left   == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x02;
+            if (pb->right  == SDL_SCANCODE_Z) p1_kbd &= (uint8_t)~0x01;
+        }
+        if (s_undo_hold_active) {
+            if (atomic_load(&s_undo_has_backup) &&
+                (SDL_GetModState() & KMOD_CTRL) && keys[SDL_SCANCODE_Z]) {
+                uint64_t now = SDL_GetTicks64();
+                if (now >= s_undo_hold_start_ms + SAVESTATE_UNDO_HOLD_MS) {
+                    savestate_undo_execute();
+                } else {
+                    s_osd_deadline_ms = now + 200;
+                }
+            } else {
+                s_undo_hold_active = 0;
+            }
+        }
+        uint8_t btn = (uint8_t)(p1_kbd |
                                 ((s1 & 2) ? controller_read_player(1)      : 0));
 #ifdef __ANDROID__
         extern uint8_t kirby_android_read_buttons(void);
@@ -2220,6 +2573,7 @@ smoke_skip_input:
             SDL_UpdateTexture(s_texture, &src_rect, present, g_render_width * 4);
             SDL_RenderCopy(s_renderer, s_texture, &src_rect, NULL);
         }
+        osd_toast_render(s_renderer);
         SDL_RenderPresent(s_renderer);
         if (benchmark_measure_callback)
             s_benchmark_present_ticks +=
@@ -2906,15 +3260,28 @@ void runner_savestate_slot_path(int slot, char *out, size_t out_len) {
 }
 
 int runner_savestate_save_slot(int slot) {
-    char path[1024];
+    char path[1100];
     savestate_slot_path(slot, path, sizeof(path));
     return savestate_save(path);
 }
 
 int runner_savestate_load_slot(int slot) {
-    char path[1024];
-    savestate_slot_path(slot, path, sizeof(path));
-    return savestate_load(path);
+    return savestate_load_slot_safe(slot, 0);
+}
+
+int runner_savestate_can_undo(void) {
+    return atomic_load(&s_undo_has_backup) &&
+           SDL_GetTicks64() <= atomic_load(&s_undo_deadline_ms);
+}
+
+int runner_savestate_undo_load(void) {
+    if (!runner_savestate_can_undo()) return 0;
+    return savestate_undo_execute();
+}
+
+int runner_savestate_undo_load_queued(void) {
+    if (!atomic_load(&s_undo_has_backup)) return 0;
+    return savestate_undo_execute();
 }
 
 void runner_import_srm_and_reset(const char *temp_path) {
