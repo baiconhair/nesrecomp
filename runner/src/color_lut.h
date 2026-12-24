@@ -57,6 +57,9 @@ typedef enum {
 // Parse a config/env token; returns false (and leaves *out) if unrecognized.
 bool nes_palette_kind_from_name(const char* name, NesPaletteKind* out);
 
+// Canonical config/CLI token for a palette kind ("raw", "2c02", "fbx").
+const char* nes_palette_kind_name(NesPaletteKind kind);
+
 // Initialize the present-time color LUT from the environment variable
 // NESRECOMP_PALETTE (default = raw). Safe to call once at startup. Reads the
 // canon g_nes_palette to build the recognition map, so call after that table

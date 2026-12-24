@@ -784,9 +784,17 @@ static void crt_aspect_warn_if_incompatible(int render_w) {
     }
 }
 
-static int present_logical_width(int render_w) {
+static int present_visible_height(void) {
+    return g_nes_config.overscan_crop ? 224 : 240;
+}
+
+static int present_overscan_y_offset(void) {
+    return g_nes_config.overscan_crop ? 8 : 0;
+}
+
+static int present_logical_width(int render_w, int vis_h) {
     if (g_nes_config.crt_aspect && render_w == 256)
-        return 320; /* 320x240 = exact 4:3 CRT presentation of 256x240 frame */
+        return (vis_h * 4 + 1) / 3; /* exact 4:3 CRT: 320x240 or 299x224 */
     return render_w;
 }
 
@@ -807,7 +815,8 @@ static void video_apply_pending(void) {
         fprintf(stderr, "SDL_CreateTexture (resize): %s\n", SDL_GetError());
         exit(1);
     }
-    int log_w = present_logical_width(g_render_width);
+    int vis_h = present_visible_height();
+    int log_w = present_logical_width(g_render_width, vis_h);
     if (s_hd_texture && hdpack_active()) {
         int hw = g_render_width * s_hd_scale, hh = 240 * s_hd_scale;
         uint32_t *nb = (uint32_t *)realloc(s_hd_buf, (size_t)hw * hh * sizeof(uint32_t));
@@ -816,7 +825,9 @@ static void video_apply_pending(void) {
             SDL_DestroyTexture(s_hd_texture);
             s_hd_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
                                              SDL_TEXTUREACCESS_STREAMING, hw, hh);
-            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, hh);
+            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
+            s_last_logical_w = log_w * s_hd_scale;
+            s_last_logical_h = vis_h * s_hd_scale;
         } else {
             /* Pack side channel could not follow: drop to native output. */
             if (nb) s_hd_buf = nb;
@@ -824,16 +835,14 @@ static void video_apply_pending(void) {
             SDL_DestroyTexture(s_hd_texture); s_hd_texture = NULL;
             hdpack_unload();
             s_hd_scale = 1;
-            int h = s_last_logical_h > 0 ? s_last_logical_h : 240;
-            SDL_RenderSetLogicalSize(s_renderer, log_w, h);
+            SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
             s_last_logical_w = log_w;
-            s_last_logical_h = h;
+            s_last_logical_h = vis_h;
         }
     } else {
-        int h = s_last_logical_h > 0 ? s_last_logical_h : 240;
-        SDL_RenderSetLogicalSize(s_renderer, log_w, h);
+        SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
         s_last_logical_w = log_w;
-        s_last_logical_h = h;
+        s_last_logical_h = vis_h;
     }
     printf("[Video] render width %d (%dL + 256 + %dR), aspect %s\n",
            g_render_width, g_widescreen_left, g_widescreen_right,
@@ -2570,29 +2579,42 @@ smoke_skip_input:
             present = s_present_buf;
         }
 
+        int src_y = 0;
         int present_h = 240;
         if (s_zoom_buf && game_compose_zoom_frame(present, s_zoom_buf, g_render_width, &present_h)) {
             present = s_zoom_buf;
+        } else {
+            src_y = present_overscan_y_offset();
+            present_h = present_visible_height();
         }
 
-        int present_w = present_logical_width(g_render_width);
-        if (present_w != s_last_logical_w || present_h != s_last_logical_h) {
-            SDL_RenderSetLogicalSize(s_renderer, present_w, present_h);
-            s_last_logical_w = present_w;
-            s_last_logical_h = present_h;
+        int present_w = present_logical_width(g_render_width, present_h);
+        int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+        int target_log_w = hd_active ? present_w * s_hd_scale : present_w;
+        int target_log_h = hd_active ? present_h * s_hd_scale : present_h;
+        if (target_log_w != s_last_logical_w || target_log_h != s_last_logical_h) {
+            SDL_RenderSetLogicalSize(s_renderer, target_log_w, target_log_h);
+            s_last_logical_w = target_log_w;
+            s_last_logical_h = target_log_h;
         }
 
         SDL_RenderClear(s_renderer);
-        SDL_Rect src_rect = { 0, 0, g_render_width, present_h };
-        if (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active()) {
+        SDL_Rect src_rect = { 0, src_y, g_render_width, present_h };
+        if (hd_active) {
             /* HD pack active: upscale the native frame + per-pixel side channel
              * into the HD buffer, present the HD texture. (A game-owned wide
              * compositor bypasses the pack: its side channel is native-space.) */
+            SDL_Rect hd_src_rect = {
+                0, src_y * s_hd_scale,
+                g_render_width * s_hd_scale, present_h * s_hd_scale
+            };
             hdpack_upscale(present, g_render_width, s_hd_buf);
             SDL_UpdateTexture(s_hd_texture, NULL, s_hd_buf, g_render_width * s_hd_scale * 4);
-            SDL_RenderCopy(s_renderer, s_hd_texture, NULL, NULL);
+            SDL_RenderCopy(s_renderer, s_hd_texture, &hd_src_rect, NULL);
         } else {
-            SDL_UpdateTexture(s_texture, &src_rect, present, g_render_width * 4);
+            SDL_UpdateTexture(s_texture, &src_rect,
+                              present + (size_t)src_y * g_render_width,
+                              g_render_width * 4);
             SDL_RenderCopy(s_renderer, s_texture, &src_rect, NULL);
         }
         osd_toast_render(s_renderer);
@@ -3011,10 +3033,11 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 #endif
         crt_aspect_warn_if_incompatible(g_render_width);
         int scale = g_nes_config.window_scale < 1 ? 1 : g_nes_config.window_scale;
-        int init_w = present_logical_width(g_render_width);
+        int init_h = present_visible_height();
+        int init_w = present_logical_width(g_render_width, init_h);
         s_window = SDL_CreateWindow(window_title,
             SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-            init_w * scale, 240 * scale,
+            init_w * scale, init_h * scale,
             win_flags);
     }
     if (!s_window) {
@@ -3057,10 +3080,11 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
      * Applies to both windowed-resize and fullscreen. */
     startup_timing_mark("renderer_created");
     {
-        int init_log_w = present_logical_width(g_render_width);
-        SDL_RenderSetLogicalSize(s_renderer, init_log_w, 240);
+        int init_log_h = present_visible_height();
+        int init_log_w = present_logical_width(g_render_width, init_log_h);
+        SDL_RenderSetLogicalSize(s_renderer, init_log_w, init_log_h);
         s_last_logical_w = init_log_w;
-        s_last_logical_h = 240;
+        s_last_logical_h = init_log_h;
     }
     SDL_RenderSetIntegerScale(s_renderer, g_nes_config.integer_scale ? SDL_TRUE : SDL_FALSE);
 
@@ -3072,7 +3096,10 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError());
         exit(1);
     }
-    SDL_RenderSetLogicalSize(s_renderer, present_logical_width(g_render_width), 240);
+    {
+        int init_log_h = present_visible_height();
+        SDL_RenderSetLogicalSize(s_renderer, present_logical_width(g_render_width, init_log_h), init_log_h);
+    }
     /* From here on geometry requests are queued and applied per frame
      * (video_apply_pending); seed the Fit mode with the real drawable size. */
     nes_video_mark_window_ready();
@@ -3093,14 +3120,18 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         s_hd_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
                                          SDL_TEXTUREACCESS_STREAMING, hw, hh);
         if (s_hd_buf && s_hd_texture) {
-            int hd_log_w = present_logical_width(g_render_width) * s_hd_scale;
-            SDL_RenderSetLogicalSize(s_renderer, hd_log_w, hh);
+            int vis_h = present_visible_height();
+            int hd_log_w = present_logical_width(g_render_width, vis_h) * s_hd_scale;
+            int hd_log_h = vis_h * s_hd_scale;
+            SDL_RenderSetLogicalSize(s_renderer, hd_log_w, hd_log_h);
+            s_last_logical_w = hd_log_w;
+            s_last_logical_h = hd_log_h;
             /* The HD logical size is larger than the native window, so integer
              * scaling would round to 0 and draw nothing. Use fractional fit and
              * size the window to the HD frame (capped to ~90% of the desktop). */
             SDL_RenderSetIntegerScale(s_renderer, SDL_FALSE);
             if (!g_nes_config.fullscreen) {
-                int ww = hd_log_w, wh = hh;
+                int ww = hd_log_w, wh = hd_log_h;
                 SDL_DisplayMode dm;
                 if (SDL_GetCurrentDisplayMode(0, &dm) == 0) {
                     double sc = 1.0;
@@ -3125,8 +3156,8 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     memset(s_framebuf, 0, VIDEO_BUF_BYTES);
 
     /* Present-time palette LUT: default Raw (passthrough, byte-identical);
-     * opt in via NESRECOMP_PALETTE={raw,2c02,fbx}. */
-    color_lut_init_from_env();
+     * configured via config.ini [Display] Palette, --palette, or NESRECOMP_PALETTE. */
+    color_lut_set((NesPaletteKind)g_nes_config.palette);
 
     /* Hide OS cursor when the Zapper crosshair replaces it */
     if (g_zapper_enabled && keybinds_zapper_mouse() && keybinds_zapper_crosshair())
@@ -3257,16 +3288,41 @@ void runner_set_crt_aspect(int enabled) {
     g_nes_config.crt_aspect = enabled ? 1 : 0;
     crt_aspect_warn_if_incompatible(g_render_width);
     if (s_renderer) {
-        int h = s_last_logical_h > 0 ? s_last_logical_h : 240;
-        int log_w = present_logical_width(g_render_width);
+        int vis_h = present_visible_height();
+        int log_w = present_logical_width(g_render_width, vis_h);
         if (s_hd_texture && hdpack_active()) {
-            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, 240 * s_hd_scale);
+            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
+            s_last_logical_w = log_w * s_hd_scale;
+            s_last_logical_h = vis_h * s_hd_scale;
         } else {
-            SDL_RenderSetLogicalSize(s_renderer, log_w, h);
+            SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
             s_last_logical_w = log_w;
-            s_last_logical_h = h;
+            s_last_logical_h = vis_h;
         }
     }
+}
+
+void runner_set_overscan_crop(int enabled) {
+    g_nes_config.overscan_crop = enabled ? 1 : 0;
+    if (s_renderer) {
+        int vis_h = present_visible_height();
+        int log_w = present_logical_width(g_render_width, vis_h);
+        if (s_hd_texture && hdpack_active()) {
+            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
+            s_last_logical_w = log_w * s_hd_scale;
+            s_last_logical_h = vis_h * s_hd_scale;
+        } else {
+            SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
+            s_last_logical_w = log_w;
+            s_last_logical_h = vis_h;
+        }
+    }
+}
+
+void runner_set_palette(int kind) {
+    if (kind < 0 || kind > 2) kind = 0;
+    g_nes_config.palette = kind;
+    color_lut_set((NesPaletteKind)kind);
 }
 
 void runner_set_aspect_mode(int mode) {

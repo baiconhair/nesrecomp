@@ -9,6 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#  define strcasecmp _stricmp
+#else
+#  include <strings.h>
+#endif
 
 // ── Alternate NES palettes (64 ARGB8888 entries each) ──────────────
 //
@@ -73,10 +78,19 @@ static const uint32_t* palette_for(NesPaletteKind k) {
 
 bool nes_palette_kind_from_name(const char* name, NesPaletteKind* out) {
   if (!name || !out) return false;
-  if (strcmp(name, "raw") == 0)  { *out = NES_PALETTE_RAW;  return true; }
-  if (strcmp(name, "2c02") == 0) { *out = NES_PALETTE_2C02; return true; }
-  if (strcmp(name, "fbx") == 0)  { *out = NES_PALETTE_FBX;  return true; }
+  if (strcasecmp(name, "raw") == 0)  { *out = NES_PALETTE_RAW;  return true; }
+  if (strcasecmp(name, "2c02") == 0) { *out = NES_PALETTE_2C02; return true; }
+  if (strcasecmp(name, "fbx") == 0)  { *out = NES_PALETTE_FBX;  return true; }
   return false;
+}
+
+const char* nes_palette_kind_name(NesPaletteKind kind) {
+  switch (kind) {
+    case NES_PALETTE_2C02: return "2c02";
+    case NES_PALETTE_FBX:  return "fbx";
+    case NES_PALETTE_RAW:
+    default:               return "raw";
+  }
 }
 
 void color_lut_set(NesPaletteKind kind) {

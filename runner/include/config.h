@@ -20,6 +20,8 @@ typedef struct {
     int aspect_mode;      /* NesAspectMode: 0 STOCK, 1 16:9, 4 FIT */
     int zoom_mode;        /* NesZoomMode: 0 100%, 1 115%, 2 125% */
     int crt_aspect;       /* 0 pixel-perfect 1:1 (256x240), 1 4:3 CRT (320x240); default 0 */
+    int overscan_crop;    /* 0 full 240p, 1 crop 8px top + 8px bottom (224p); default 0 */
+    int palette;          /* NesPaletteKind: 0 raw, 1 2c02, 2 fbx; default 0 */
 
     /* Audio (always on) */
     int volume;           /* 0..100; default 100 */
