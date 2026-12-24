@@ -754,6 +754,7 @@ static uint32_t          *s_zapper_snapbuf = NULL;
 static uint32_t          *s_zoom_buf = NULL;
 static int               s_last_logical_w = 0;
 static int               s_last_logical_h = 0;
+static int               s_tex_h          = 240;
 
 static void video_alloc_buffers(void) {
     if (s_framebuf) return;
@@ -808,15 +809,16 @@ static void video_apply_pending(void) {
      * previous picture on purpose); start from black. */
     memset(s_framebuf, 0, VIDEO_BUF_BYTES);
     if (!s_renderer) return;
+    int vis_h = present_visible_height();
+    int log_w = present_logical_width(g_render_width, vis_h);
     if (s_texture) SDL_DestroyTexture(s_texture);
+    s_tex_h = vis_h;
     s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
-                                  SDL_TEXTUREACCESS_STREAMING, g_render_width, 240);
+                                  SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
     if (!s_texture) {
         fprintf(stderr, "SDL_CreateTexture (resize): %s\n", SDL_GetError());
         exit(1);
     }
-    int vis_h = present_visible_height();
-    int log_w = present_logical_width(g_render_width, vis_h);
     if (s_hd_texture && hdpack_active()) {
         int hw = g_render_width * s_hd_scale, hh = 240 * s_hd_scale;
         uint32_t *nb = (uint32_t *)realloc(s_hd_buf, (size_t)hw * hh * sizeof(uint32_t));
@@ -2599,7 +2601,6 @@ smoke_skip_input:
         }
 
         SDL_RenderClear(s_renderer);
-        SDL_Rect src_rect = { 0, src_y, g_render_width, present_h };
         if (hd_active) {
             /* HD pack active: upscale the native frame + per-pixel side channel
              * into the HD buffer, present the HD texture. (A game-owned wide
@@ -2612,10 +2613,26 @@ smoke_skip_input:
             SDL_UpdateTexture(s_hd_texture, NULL, s_hd_buf, g_render_width * s_hd_scale * 4);
             SDL_RenderCopy(s_renderer, s_hd_texture, &hd_src_rect, NULL);
         } else {
-            SDL_UpdateTexture(s_texture, &src_rect,
-                              present + (size_t)src_y * g_render_width,
-                              g_render_width * 4);
-            SDL_RenderCopy(s_renderer, s_texture, &src_rect, NULL);
+            if (present_h > s_tex_h) {
+                SDL_DestroyTexture(s_texture);
+                s_tex_h = present_h;
+                s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                              SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
+                if (s_texture) {
+                    SDL_SetTextureScaleMode(s_texture,
+                        g_nes_config.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+                }
+            }
+            const uint32_t *vis_ptr = present + (size_t)src_y * g_render_width;
+            if (present_h == s_tex_h) {
+                /* Full-texture upload/copy avoids bilinear edge bleed on overscan rows. */
+                SDL_UpdateTexture(s_texture, NULL, vis_ptr, g_render_width * 4);
+                SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+            } else {
+                SDL_Rect dst_rect = { 0, 0, g_render_width, present_h };
+                SDL_UpdateTexture(s_texture, &dst_rect, vis_ptr, g_render_width * 4);
+                SDL_RenderCopy(s_renderer, s_texture, &dst_rect, NULL);
+            }
         }
         osd_toast_render(s_renderer);
         SDL_RenderPresent(s_renderer);
@@ -2650,9 +2667,18 @@ void runner_present_framebuf(const uint32_t *argb_buf) {
     if (!s_texture || !s_renderer || !argb_buf) return;
     /* Copy to s_framebuf so TCP screenshots see the presented frame. */
     memcpy(s_framebuf, argb_buf, (size_t)g_render_width * 240 * 4);
-    SDL_UpdateTexture(s_texture, NULL, argb_buf, g_render_width * 4);
+    int src_y = present_overscan_y_offset();
+    int vis_h = present_visible_height();
+    const uint32_t *vis_ptr = argb_buf + (size_t)src_y * g_render_width;
     SDL_RenderClear(s_renderer);
-    SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+    if (vis_h == s_tex_h) {
+        SDL_UpdateTexture(s_texture, NULL, vis_ptr, g_render_width * 4);
+        SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+    } else {
+        SDL_Rect r = { 0, 0, g_render_width, vis_h };
+        SDL_UpdateTexture(s_texture, &r, vis_ptr, g_render_width * 4);
+        SDL_RenderCopy(s_renderer, s_texture, &r, NULL);
+    }
     SDL_RenderPresent(s_renderer);
 }
 
@@ -2747,6 +2773,22 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     startup_timing_begin();
     startup_timing_mark("runner_enter");
     video_alloc_buffers();
+
+    /* Apply NESRECOMP_PALETTE env override before CLI parsing so precedence is
+     * always CLI > env > config.ini for every nesrecomp game. */
+    {
+        const char *pal_env = getenv("NESRECOMP_PALETTE");
+        if (pal_env && *pal_env) {
+            NesPaletteKind k = NES_PALETTE_RAW;
+            if (nes_palette_kind_from_name(pal_env, &k)) {
+                g_nes_config.palette = (int)k;
+            } else {
+                fprintf(stderr, "[color_lut] unknown NESRECOMP_PALETTE='%s' "
+                                "(raw|2c02|fbx); keeping %s\n",
+                        pal_env, nes_palette_kind_name((NesPaletteKind)g_nes_config.palette));
+            }
+        }
+    }
 
     /* Parse optional flags */
     for (int i = 2; i < argc; i++) {
@@ -3088,10 +3130,11 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     }
     SDL_RenderSetIntegerScale(s_renderer, g_nes_config.integer_scale ? SDL_TRUE : SDL_FALSE);
 
+    s_tex_h = present_visible_height();
     s_texture = SDL_CreateTexture(s_renderer,
         SDL_PIXELFORMAT_ARGB8888,
         SDL_TEXTUREACCESS_STREAMING,
-        g_render_width, 240);
+        g_render_width, s_tex_h);
     if (!s_texture) {
         fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError());
         exit(1);
@@ -3276,8 +3319,9 @@ void runner_set_linear_filter(int linear) {
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear ? "linear" : "nearest");
     if (s_renderer && s_texture) {
         SDL_DestroyTexture(s_texture);
+        s_tex_h = present_visible_height();
         s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
-                                      SDL_TEXTUREACCESS_STREAMING, g_render_width, 240);
+                                      SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
         if (s_texture) {
             SDL_SetTextureScaleMode(s_texture, linear ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
         }
@@ -3307,6 +3351,16 @@ void runner_set_overscan_crop(int enabled) {
     if (s_renderer) {
         int vis_h = present_visible_height();
         int log_w = present_logical_width(g_render_width, vis_h);
+        if (s_texture && s_tex_h != vis_h) {
+            SDL_DestroyTexture(s_texture);
+            s_tex_h = vis_h;
+            s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                          SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
+            if (s_texture) {
+                SDL_SetTextureScaleMode(s_texture,
+                    g_nes_config.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+            }
+        }
         if (s_hd_texture && hdpack_active()) {
             SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
             s_last_logical_w = log_w * s_hd_scale;
