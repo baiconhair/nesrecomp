@@ -57,6 +57,7 @@ typedef struct {
     int wide_actors;                 /* 0 off, 1 on; default 0 */
     int reflections;                 /* 0 off, 1 on; default 0 */
     int underwater_translucency;     /* 0 off, 1 on; default 0 */
+    int emissive_lights;             /* 0 off, 1 on; default 0 */
     int clean_scrolling;             /* 0 off, 1 on; default 1 */
     int expand_hud;                  /* 0 off (black HUD margins), 1 on (extend HUD); default 1 */
     int margin_style;                /* 0 off, 1 fade, 2 border, 3 mist, 4 raw; default 1 */
