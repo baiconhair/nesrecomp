@@ -219,16 +219,19 @@ static int16_t s_t0_ring[APU_T0_CHANNELS][APU_RING_SIZE];
 static int16_t s_t0_frame[APU_T0_CHANNELS][APU_T0_FRAME_MAX];
 static int     s_timer_periods_ready;
 
-/* Authentic NES hardware high-pass filter chain (cascade of 90 Hz and 440 Hz 1st-order IIR HPFs)
- * a1 = exp(-2*pi*90/44100)  ~= 0.9872584f
- * a2 = exp(-2*pi*440/44100) ~= 0.9392334f */
+/* Authentic NES hardware RC filter chain:
+ *   90 Hz 1st-order HPF:  a1 = exp(-2*pi*90/44100)       ~= 0.9872584f
+ *   440 Hz 1st-order HPF: a2 = exp(-2*pi*440/44100)      ~= 0.9392334f
+ *   14 kHz 1st-order LPF: b  = 1 - exp(-2*pi*14000/44100) ~= 0.8639324f */
 static const float s_hpf_a1 = 0.9872584f;
 static const float s_hpf_a2 = 0.9392334f;
+static const float s_lpf_b  = 0.8639324f;
 static float s_hpf_x1 = 0.0f;
 static float s_hpf_y1 = 0.0f;
 static float s_hpf_y2 = 0.0f;
-static float s_hpf_x1_l = 0.0f, s_hpf_y1_l = 0.0f, s_hpf_y2_l = 0.0f;
-static float s_hpf_x1_r = 0.0f, s_hpf_y1_r = 0.0f, s_hpf_y2_r = 0.0f;
+static float s_lpf_y  = 0.0f;
+static float s_hpf_x1_l = 0.0f, s_hpf_y1_l = 0.0f, s_hpf_y2_l = 0.0f, s_lpf_y_l = 0.0f;
+static float s_hpf_x1_r = 0.0f, s_hpf_y1_r = 0.0f, s_hpf_y2_r = 0.0f, s_lpf_y_r = 0.0f;
 
 static bool s_output_active = false;
 void apu_set_output_active(bool active) {
@@ -236,9 +239,9 @@ void apu_set_output_active(bool active) {
         s_out_acc = 0.0f;
         s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f;
         s_mix_n = 0;
-        s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
-        s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = 0.0f;
-        s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = 0.0f;
+        s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = s_lpf_y = 0.0f;
+        s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = s_lpf_y_l = 0.0f;
+        s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = s_lpf_y_r = 0.0f;
     }
     s_output_active = active;
 }
@@ -551,9 +554,9 @@ void apu_init(void) {
     s_shadow_cached = -1;
     s_t0_cached = -1;
     memset(s_t0_acc, 0, sizeof(s_t0_acc));
-    s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
-    s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = 0.0f;
-    s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = 0.0f;
+    s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = s_lpf_y = 0.0f;
+    s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = s_lpf_y_l = 0.0f;
+    s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = s_lpf_y_r = 0.0f;
     apu_reset_channel_pans();
     s_apu_starve_events = 0; s_apu_starve_samples = 0;
     s_output_active = false;
@@ -760,15 +763,17 @@ static void ring_push_stereo(int16_t s_m, int16_t s_l, int16_t s_r) {
     s_ring_head = nh;
 }
 
-static inline float apply_hpf_clamp(float x, float *x1, float *y1, float *y2) {
+static inline float apply_nes_filter_clamp(float x, float *x1, float *y1, float *y2, float *ylp) {
     float oy1 = s_hpf_a1 * (*y1 + x - *x1);
     float oy2 = s_hpf_a2 * (*y2 + oy1 - *y1);
-    *x1 = x;
-    *y1 = oy1;
-    *y2 = oy2;
-    if (oy2 >  32767.0f) oy2 =  32767.0f;
-    if (oy2 < -32767.0f) oy2 = -32767.0f;
-    return oy2;
+    float olp = *ylp + s_lpf_b * (oy2 - *ylp);
+    *x1  = x;
+    *y1  = oy1;
+    *y2  = oy2;
+    *ylp = olp;
+    if (olp >  32767.0f) olp =  32767.0f;
+    if (olp < -32767.0f) olp = -32767.0f;
+    return olp;
 }
 
 /* Advance all five channel timers by `dc` CPU cycles (the same stepping the old
@@ -876,18 +881,19 @@ void apu_clock_cycles(int cpu_cycles) {
             }
             if (!s_pan_active) {
                 float sample = mix_sample_f(NULL);
-                float y2 = apply_hpf_clamp(sample, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2);
+                float y2 = apply_nes_filter_clamp(sample, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2, &s_lpf_y);
                 s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
                 s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
                 s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
+                s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
                 int16_t m = (int16_t)y2;
                 ring_push_stereo(m, m, m);
             } else {
                 float sl = 0.0f, sr = 0.0f;
                 float sample = mix_stereo_sample_f(NULL, &sl, &sr);
-                float ym = apply_hpf_clamp(sample, &s_hpf_x1,   &s_hpf_y1,   &s_hpf_y2);
-                float yl = apply_hpf_clamp(sl,     &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l);
-                float yr = apply_hpf_clamp(sr,     &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r);
+                float ym = apply_nes_filter_clamp(sample, &s_hpf_x1,   &s_hpf_y1,   &s_hpf_y2,   &s_lpf_y);
+                float yl = apply_nes_filter_clamp(sl,     &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l, &s_lpf_y_l);
+                float yr = apply_nes_filter_clamp(sr,     &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r, &s_lpf_y_r);
                 ring_push_stereo((int16_t)ym, (int16_t)yl, (int16_t)yr);
             }
         }
@@ -927,8 +933,8 @@ void apu_clock_cycles(int cpu_cycles) {
             if (avg >  32767.0f) avg =  32767.0f;
             if (avg < -32767.0f) avg = -32767.0f;
 
-            /* Authentic NES hardware high-pass filter chain: cascade of 90 Hz and 440 Hz HPFs */
-            float y2 = apply_hpf_clamp(avg, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2);
+            /* Authentic NES hardware RC filter chain: 90 Hz HPF -> 440 Hz HPF -> 14 kHz LPF */
+            float y2 = apply_nes_filter_clamp(avg, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2, &s_lpf_y);
             int16_t canon = (int16_t)y2;
 
             int16_t out_l = canon, out_r = canon;
@@ -936,6 +942,7 @@ void apu_clock_cycles(int cpu_cycles) {
                 s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
                 s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
                 s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
+                s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
             } else {
                 float avg_l = (s_mix_n > 0) ? s_mix_acc_l / (float)s_mix_n : 0.0f;
                 float avg_r = (s_mix_n > 0) ? s_mix_acc_r / (float)s_mix_n : 0.0f;
@@ -943,8 +950,8 @@ void apu_clock_cycles(int cpu_cycles) {
                 if (avg_l < -32767.0f) avg_l = -32767.0f;
                 if (avg_r >  32767.0f) avg_r =  32767.0f;
                 if (avg_r < -32767.0f) avg_r = -32767.0f;
-                out_l = (int16_t)apply_hpf_clamp(avg_l, &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l);
-                out_r = (int16_t)apply_hpf_clamp(avg_r, &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r);
+                out_l = (int16_t)apply_nes_filter_clamp(avg_l, &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l, &s_lpf_y_l);
+                out_r = (int16_t)apply_nes_filter_clamp(avg_r, &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r, &s_lpf_y_r);
             }
 
             if (s_t0_cached) {
@@ -1277,8 +1284,8 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     s_out_acc = s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f;
     s_mix_n = 0;
     memset(&s_lv_last, 0, sizeof(s_lv_last));
-    s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = 0.0f;
-    s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = 0.0f;
-    s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = 0.0f;
+    s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = s_lpf_y = 0.0f;
+    s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = s_lpf_y_l = 0.0f;
+    s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = s_lpf_y_r = 0.0f;
     return 1;
 }
