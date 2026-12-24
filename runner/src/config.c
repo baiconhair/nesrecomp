@@ -72,7 +72,7 @@ void nesrecomp_exe_dir(char *out, size_t max_len) {
 NesConfig g_nes_config = {
     /*window_scale*/ 3, /*fullscreen*/ 0, /*integer_scale*/ 1, /*linear_filter*/ 0,
     /*renderer*/ 0, /*widescreen*/ 0,
-    /*aspect_mode*/ 0, /*zoom_mode*/ 0,
+    /*aspect_mode*/ 0, /*zoom_mode*/ 0, /*crt_aspect*/ 0,
     /*volume*/ 100, /*stereo_sfx*/ 0, /*stereo_sfx_width*/ 75,
     /*player_src*/ { 3, 2, 2, 2 }, /*deadzone*/ { 30, 30, 30, 30 },
     /*skip_launcher*/ 0,
@@ -90,7 +90,7 @@ void config_set_defaults(NesConfig *c) {
     NesConfig d = {
         3, 0, 1, 0,
         0, 0,
-        0, 0,
+        0, 0, 0,
         100, 0, 75,
         { 3, 2, 2, 2 }, { 30, 30, 30, 30 },
         0,
@@ -180,6 +180,7 @@ void config_load(const char *path) {
         else if (!strcmp(key, "Widescreen"))    g_nes_config.widescreen    = val ? 1 : 0;
         else if (!strcmp(key, "AspectMode"))    g_nes_config.aspect_mode   = clampi(val, 0, 4);
         else if (!strcmp(key, "ZoomMode"))      g_nes_config.zoom_mode     = clampi(val, 0, 2);
+        else if (!strcmp(key, "CrtAspect"))     g_nes_config.crt_aspect    = val ? 1 : 0;
         else if (!strcmp(key, "Volume"))        g_nes_config.volume        = clampi(val, 0, 100);
         else if (!strcmp(key, "StereoSfx"))     g_nes_config.stereo_sfx    = val ? 1 : 0;
         else if (!strcmp(key, "StereoSfxWidth")) g_nes_config.stereo_sfx_width = clampi(val, 0, 100);
@@ -243,6 +244,7 @@ void config_save(const char *path) {
     fprintf(f, "Widescreen = %d\n",    c->widescreen);
     fprintf(f, "AspectMode = %d\n",    c->aspect_mode);
     fprintf(f, "ZoomMode = %d\n",      c->zoom_mode);
+    fprintf(f, "CrtAspect = %d\n",     c->crt_aspect);
     fprintf(f, "HdPackEnabled = %d\n", c->hdpack_enabled);
     fprintf(f, "HdPackDir = %s\n",     c->hdpack_dir);
     fprintf(f, "[Audio]\n");

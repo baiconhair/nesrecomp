@@ -19,6 +19,7 @@ typedef struct {
     int widescreen;       /* experimental 16:9 (per-game; SMB); default 0 */
     int aspect_mode;      /* NesAspectMode: 0 STOCK, 1 16:9, 4 FIT */
     int zoom_mode;        /* NesZoomMode: 0 100%, 1 115%, 2 125% */
+    int crt_aspect;       /* 0 pixel-perfect 1:1 (256x240), 1 4:3 CRT (320x240); default 0 */
 
     /* Audio (always on) */
     int volume;           /* 0..100; default 100 */
