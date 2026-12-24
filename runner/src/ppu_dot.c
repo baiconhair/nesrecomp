@@ -59,8 +59,7 @@ static int s_v_init    = 0;     /* 0 until the first painted scanline this frame
 static int s_use_canon = 0;     /* 1 when the canonical (scroll_y>=240) path is active */
 static int s_v_coarse_y = 0, s_v_fine_y = 0, s_v_nt_row = 0;  /* canonical state */
 static int s_abs_nt_y   = -1;   /* linear-path absolute nametable Y */
-static int s_last_sy_y  = -1;
-static int s_last_nt_yb = -1;
+static uint64_t s_last_v_epoch = 0;
 
 /* ---- palette resolve (mirror of ppu_renderer.c bg_color) ---- */
 static inline uint32_t dot_bg_color(int pal_base, int color_idx) {
@@ -94,9 +93,9 @@ static void dot_capture_sprite_suppression(void) {
  * swap CHR banks / scroll mid-frame; if it wrote $2006 (changed v) we resync the
  * render scroll from v. Guarded by s_busy against re-entry. */
 static void dot_fire_mmc3_irq(void) {
-    uint16_t v_before = g_ppuaddr;
+    uint64_t v_epoch_before = runtime_get_ppu_v_write_epoch();
     runtime_call_irq_handler();
-    if (g_ppuaddr != v_before)
+    if (runtime_get_ppu_v_write_epoch() != v_epoch_before)
         runtime_sync_scroll_from_v();
 }
 
@@ -148,10 +147,11 @@ static void dot_render_scanline(int sy, uint32_t *target, int snapshot) {
         int mirroring = mapper_get_mirroring();
 
         /* Vertical scroll: re-derive on the first painted scanline of the frame
-         * or any Y-scroll-source change (mid-frame split). scroll_y >= 240 selects
-         * the canonical negative-Y state machine (e.g. Yoshi's title at $F8); else
-         * the linear abs_nt_y model. */
-        if (!s_v_init || g_ppuscroll_y != s_last_sy_y || cur_nt_yb != s_last_nt_yb) {
+         * or when a mid-frame $2006 write pair completed (v_write_epoch changed).
+         * Mid-frame $2005 writes update only horizontal scroll on real NES
+         * hardware and must not reload v's vertical state. */
+        uint64_t cur_v_epoch = runtime_get_ppu_v_write_epoch();
+        if (!s_v_init || cur_v_epoch != s_last_v_epoch) {
             if (g_ppuscroll_y >= 240) {
                 s_use_canon  = 1;
                 s_v_coarse_y = (g_ppuscroll_y >> 3) & 0x1F;
@@ -161,7 +161,8 @@ static void dot_render_scanline(int sy, uint32_t *target, int snapshot) {
                 s_use_canon = 0;
                 s_abs_nt_y  = g_ppuscroll_y + (cur_nt_yb ? 240 : 0);
             }
-            s_v_init = 1;
+            s_v_init       = 1;
+            s_last_v_epoch = cur_v_epoch;
         }
 
         int nt_row, local_ty, tile_row;
@@ -226,8 +227,6 @@ static void dot_render_scanline(int sy, uint32_t *target, int snapshot) {
         } else {
             s_abs_nt_y++;
         }
-        s_last_sy_y  = g_ppuscroll_y;
-        s_last_nt_yb = cur_nt_yb;
     }
 
     /* Sprites ($2001 bit4). Back-to-front so sprite 0 lands on top; sprite-0
@@ -331,11 +330,12 @@ static void dot_step_scanline(void) {
 void ppu_dot_render_snapshot(uint32_t *buf) {
     if (!buf || g_render_width > DOT_MAXW) return;
     int v0=s_v_init, v1=s_use_canon, v2=s_v_coarse_y, v3=s_v_fine_y, v4=s_v_nt_row,
-        v5=s_abs_nt_y, v6=s_last_sy_y, v7=s_last_nt_yb;
-    s_v_init = 0; s_abs_nt_y = -1; s_last_sy_y = -1; s_last_nt_yb = -1;
+        v5=s_abs_nt_y;
+    uint64_t v6=s_last_v_epoch;
+    s_v_init = 0; s_abs_nt_y = -1; s_last_v_epoch = runtime_get_ppu_v_write_epoch();
     for (int sy = 0; sy < VISIBLE_LINES; sy++) dot_render_scanline(sy, buf, 1);
     s_v_init=v0; s_use_canon=v1; s_v_coarse_y=v2; s_v_fine_y=v3; s_v_nt_row=v4;
-    s_abs_nt_y=v5; s_last_sy_y=v6; s_last_nt_yb=v7;
+    s_abs_nt_y=v5; s_last_v_epoch=v6;
 }
 
 /* ---- public API ---- */
@@ -411,6 +411,5 @@ void ppu_dot_frame_boundary(void) {
     s_prerender_done = 0;
     s_v_init         = 0;
     s_abs_nt_y       = -1;
-    s_last_sy_y      = -1;
-    s_last_nt_yb     = -1;
+    s_last_v_epoch   = runtime_get_ppu_v_write_epoch();
 }

@@ -325,6 +325,17 @@ int  ppu_renderer_set_custom_render(NesCustomRenderFn fn, void *user); /* 1 ok, 
 int  ppu_renderer_custom_render_active(void);
 const uint8_t *ppu_renderer_get_pre_irq_chr(void);
 
+typedef struct {
+    int16_t origin_x;   /* 0..511 horizontal scroll origin (scroll_x + nt_x*256) */
+    uint8_t nt_row;     /* 0..1 virtual nametable Y row */
+    uint8_t local_ty;   /* 0..31 nametable tile row (coarse Y) */
+    uint8_t tile_row;   /* 0..7 fine Y pixel row inside tile */
+    uint8_t ppuctrl;    /* effective PPUCTRL for this scanline */
+    uint8_t valid;      /* 1 if painted during the last render_frame_native() */
+} PpuScanlineScroll;
+
+int ppu_renderer_get_scanline_scroll(int sy, PpuScanlineScroll *out);
+
 /* Per-slot sprite placement for ppu_renderer_draw_sprites_wide(). Receives
  * the slot, its unwrapped screen X (the widescreen sidecar when enabled,
  * else the OAM byte) and OAM Y+1; writes the destination X in `out`

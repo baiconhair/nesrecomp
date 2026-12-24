@@ -44,6 +44,9 @@ static int s_mirroring;
 static int s_irq_after;
 static int s_irq_fire_line;
 static int s_irq_line;
+static int s_irq_writes_2006 = 1;
+static uint64_t s_v_write_epoch = 0;
+static uint32_t s_chr_epoch = 0;
 static int s_hd_record;
 static HdPixel s_pixels[512 * 240];
 
@@ -67,11 +70,21 @@ uint8_t game_ram_read_hook(uint16_t pc, uint16_t addr, uint8_t val) {
 }
 
 void runtime_call_irq_handler(void) {
-    g_ppuctrl ^= 0x11;
-    g_ppuscroll_x = (uint8_t)(g_ppuscroll_x + 3);
-    g_ppuscroll_y = (uint8_t)(g_ppuscroll_y + 5);
-    g_chr_ram[0x1000] ^= 0x55;
-    g_ppu_pal[3] ^= 0x03;
+    if (s_irq_writes_2006) {
+        g_ppuctrl ^= 0x11;
+        g_ppuscroll_x = (uint8_t)(g_ppuscroll_x + 3);
+        g_ppuscroll_y = (uint8_t)(g_ppuscroll_y + 5);
+        g_chr_ram[0x1000] ^= 0x55;
+        s_chr_epoch++;
+        g_ppu_pal[3] ^= 0x03;
+        s_v_write_epoch++;
+    } else {
+        /* Mid-frame $2005-only horizontal parallax split (e.g. Kirby $FB86):
+         * updates X scroll and writes a dummy >=240 value to g_ppuscroll_y
+         * without completing a $2006 pair. */
+        g_ppuscroll_x = 0xF9;
+        g_ppuscroll_y = 0xF9;
+    }
 }
 
 void runtime_sync_scroll_from_v(void) {
@@ -89,7 +102,7 @@ uint16_t runtime_get_ppu_t(void) {
 }
 
 uint64_t runtime_get_ppu_v_write_epoch(void) {
-    return 0;
+    return s_v_write_epoch;
 }
 
 int runtime_scroll_from_t_valid(void) {
@@ -129,6 +142,10 @@ int runtime_get_mapper_irq_split(int *scanline, uint8_t *ctrl_before,
 
 int mapper_get_mirroring(void) {
     return s_mirroring;
+}
+
+uint32_t mapper_get_chr_epoch(void) {
+    return s_chr_epoch;
 }
 
 int mapper_clock_scanline(void) {
@@ -262,6 +279,9 @@ static void init_state(void) {
     s_irq_after = 0;
     s_irq_line = 0;
     s_irq_fire_line = 0;
+    s_irq_writes_2006 = 1;
+    s_v_write_epoch = 0;
+    s_chr_epoch = 0;
     s_hd_record = 0;
     g_render_width = 256;
     g_widescreen_left = 0;
@@ -373,6 +393,32 @@ int main(void) {
     ppu_render_frame(fb);
     if (check_case(&irq_split, fb))
         return 1;
+
+    /* Mid-frame $2005-only IRQ: X scroll must update on line 23 while vertical
+     * scroll continues incrementing linearly from frame-start scroll_y=7
+     * without jumping to 0xF9 or entering negative-Y canonical mode. */
+    init_state();
+    s_irq_after = 1;
+    s_irq_fire_line = 23;
+    s_irq_writes_2006 = 0;
+    ppu_render_frame(fb);
+    {
+        PpuScanlineScroll before_sc, after_sc;
+        if (!ppu_renderer_get_scanline_scroll(22, &before_sc) ||
+            !ppu_renderer_get_scanline_scroll(23, &after_sc)) {
+            fprintf(stderr, "irq_split_2005_only: missing scanline scroll\n");
+            return 1;
+        }
+        int y22 = before_sc.nt_row * 240 + before_sc.local_ty * 8 + before_sc.tile_row;
+        int y23 = after_sc.nt_row * 240 + after_sc.local_ty * 8 + after_sc.tile_row;
+        if (before_sc.origin_x != 5 || after_sc.origin_x != 0xF9 ||
+            y22 != 7 + 22 || y23 != 7 + 23) {
+            fprintf(stderr,
+                    "irq_split_2005_only mismatch: x=(%d,%d) y=(%d,%d)\n",
+                    before_sc.origin_x, after_sc.origin_x, y22, y23);
+            return 1;
+        }
+    }
 
     const CaseExpect hdpack_meta = {
         "hdpack_meta", 0xc63bd627u, 0xd48cd6f3u, 0xdc1b1addu, 0x40u

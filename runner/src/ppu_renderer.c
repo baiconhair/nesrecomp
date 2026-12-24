@@ -110,6 +110,7 @@ int      g_render_post_irq_chr_base = 0;
  * because its rows render in scanline order alongside the IRQ service. */
 static uint8_t s_chr_pre_irq[0x2000];
 static int     s_chr_pre_irq_valid = 0;
+static PpuScanlineScroll s_scanline_scroll[240];
 int      g_render_post_irq_origin_y = 0;
 int      g_render_post_irq_phys_nt = -1;
 int      g_render_post_irq_use_hud = -1;
@@ -470,13 +471,17 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
     if (g_disable_render_irq)
         return;
     if (mapper_clock_scanline()) {
-        g_render_irq_ppuctrl_before = g_ppuctrl;
-        g_render_irq_ppumask_before = g_ppumask;
-        g_render_irq_scrollx_before = g_ppuscroll_x;
-        g_render_irq_scrolly_before = g_ppuscroll_y;
+        if (!g_render_irq_fired) {
+            g_render_irq_ppuctrl_before = g_ppuctrl;
+            g_render_irq_ppumask_before = g_ppumask;
+            g_render_irq_scrollx_before = g_ppuscroll_x;
+            g_render_irq_scrolly_before = g_ppuscroll_y;
+        }
+        int captured_chr_here = 0;
         if (!s_chr_pre_irq_valid) {
             memcpy(s_chr_pre_irq, g_chr_ram, sizeof(s_chr_pre_irq));
             s_chr_pre_irq_valid = 1;
+            captured_chr_here = 1;
         }
         uint32_t chr_epoch_before = mapper_get_chr_epoch();
         uint64_t v_write_epoch_before = runtime_get_ppu_v_write_epoch();
@@ -493,8 +498,9 @@ static void service_mmc3_scanline_irq(int reported_scanline) {
         g_render_irq_ppuctrl_after  = g_ppuctrl;
         g_render_irq_scrollx_after  = g_ppuscroll_x;
         g_render_irq_scrolly_after  = g_ppuscroll_y;
-        g_render_irq_chr_changed = (mapper_get_chr_epoch() != chr_epoch_before);
-        if (!g_render_irq_chr_changed) {
+        int chr_changed_here = (mapper_get_chr_epoch() != chr_epoch_before);
+        g_render_irq_chr_changed |= chr_changed_here;
+        if (captured_chr_here && !chr_changed_here) {
             s_chr_pre_irq_valid = 0;
         }
     }
@@ -713,7 +719,10 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
     }
 
     /* Only render if BG rendering is enabled ($2001 bit 3) */
-    if (!(g_ppumask & 0x08)) goto render_sprites;
+    if (!(g_ppumask & 0x08)) {
+        memset(s_scanline_scroll, 0, sizeof(s_scanline_scroll));
+        goto render_sprites;
+    }
 
     {
         /* Frame-start sync of v from t — see 81b8a47 commit message for rationale */
@@ -824,6 +833,8 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
         int use_canonical = 0;
         int v_initialized = 0;
         int v_last_use_hud = -1;
+        int v_last_after_mapper_irq = 0;
+        uint64_t v_last_v_epoch = runtime_get_ppu_v_write_epoch();
         int v_last_scroll_y = -1;
         int v_last_ppuctrl_nt = -1;
 
@@ -904,13 +915,19 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
             int origin_x = scroll_x + ((ppuctrl_row & 0x01) ? 256 : 0);
             int origin_y = scroll_y + ((ppuctrl_row & 0x02) ? 240 : 0);
 
-            /* (Re)initialize the canonical state on first scanline, on
-             * use_hud transition, OR if scroll source changed mid-frame. */
+            /* (Re)initialize the vertical PPU state on the first scanline, on a
+             * sprite-0 use_hud transition, on a mapper-40 split transition, OR
+             * when a mid-frame $2006 write pair completed (v_write_epoch
+             * changed). On real NES hardware, mid-frame $2005 writes (like
+             * Kirby's $FB86 parallax IRQ doing STA $2005; STA $2005 without
+             * $2006) update only horizontal scroll at dot 257 and NEVER reload
+             * v's vertical components. */
             int cur_nt_y_bit = (ppuctrl_row & 0x02) ? 1 : 0;
+            uint64_t cur_v_epoch = runtime_get_ppu_v_write_epoch();
             if (!v_initialized
                 || use_hud != v_last_use_hud
-                || scroll_y != v_last_scroll_y
-                || cur_nt_y_bit != v_last_ppuctrl_nt) {
+                || after_mapper_irq != v_last_after_mapper_irq
+                || cur_v_epoch != v_last_v_epoch) {
                 if (scroll_y >= 240) {
                     use_canonical = 1;
                     v_coarse_y = (scroll_y >> 3) & 0x1F;
@@ -919,19 +936,24 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
                 } else {
                     use_canonical = 0;
                 }
-                v_initialized     = 1;
-                v_last_use_hud    = use_hud;
                 /* Reset abs_nt_y only when the Y scroll source actually
-                 * changed (IRQ mid-frame split).  A sprite-0 HUD/game
-                 * transition with the same scroll_y must NOT reset — the
-                 * incremental counter is already correct from prior rows. */
+                 * changed ($2006 split / mapper-40 split / sprite-0 with a
+                 * different scroll_y). A sprite-0 HUD/game transition with
+                 * the same scroll_y must NOT reset — the incremental counter
+                 * is already correct from prior rows. */
                 if (abs_nt_y < 0
+                    || cur_v_epoch != v_last_v_epoch
+                    || after_mapper_irq != v_last_after_mapper_irq
                     || scroll_y != v_last_scroll_y
                     || cur_nt_y_bit != v_last_ppuctrl_nt) {
                     abs_nt_y = scroll_y + (cur_nt_y_bit ? 240 : 0);
                 }
-                v_last_scroll_y   = scroll_y;
-                v_last_ppuctrl_nt = cur_nt_y_bit;
+                v_initialized           = 1;
+                v_last_use_hud          = use_hud;
+                v_last_after_mapper_irq = after_mapper_irq;
+                v_last_v_epoch          = cur_v_epoch;
+                v_last_scroll_y         = scroll_y;
+                v_last_ppuctrl_nt       = cur_nt_y_bit;
             }
 
             int nt_row, local_ty, tile_row;
@@ -947,6 +969,13 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
                 nt_row   = (tile_y >= 30) ? 1 : 0;
                 local_ty = tile_y % 30;
             }
+
+            s_scanline_scroll[sy].origin_x = (int16_t)origin_x;
+            s_scanline_scroll[sy].nt_row   = (uint8_t)nt_row;
+            s_scanline_scroll[sy].local_ty = (uint8_t)local_ty;
+            s_scanline_scroll[sy].tile_row = (uint8_t)tile_row;
+            s_scanline_scroll[sy].ppuctrl  = ppuctrl_row;
+            s_scanline_scroll[sy].valid    = 1;
 
             /* Capture nt_row for post-IRQ diagnostic */
             if ((g_render_irq_fired && sy == g_render_irq_scanline + 1) ||
@@ -1454,6 +1483,13 @@ int ppu_renderer_custom_render_active(void) {
 
 const uint8_t *ppu_renderer_get_pre_irq_chr(void) {
     return s_chr_pre_irq_valid ? s_chr_pre_irq : g_chr_ram;
+}
+
+int ppu_renderer_get_scanline_scroll(int sy, PpuScanlineScroll *out) {
+    if (!out || sy < 0 || sy >= 240 || !s_scanline_scroll[sy].valid)
+        return 0;
+    *out = s_scanline_scroll[sy];
+    return 1;
 }
 
 void ppu_render_frame(uint32_t *framebuf) {
