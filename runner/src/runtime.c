@@ -6,6 +6,8 @@
 uint8_t g_open_bus = 0;
 int g_runtime_read_hooks_active = 0;
 int g_runtime_write_hooks_active = 0;
+const uint8_t *g_fast_read_8k[8] = {0};
+uint8_t g_sram_fast_write = 0;
 #define s_open_bus g_open_bus
 #include "debug_server.h"
 #include "mapper.h"
@@ -497,7 +499,10 @@ void runtime_init(void) {
     nes_foreign_trace_init_dump();
     fallback_telemetry_init();
     if (getenv("NESRECOMP_WRITE_WATCH")) g_runtime_write_hooks_active = 1;
-    if (getenv("NESRECOMP_TRACE_AA98")) g_runtime_read_hooks_active = 1;
+    if (getenv("NESRECOMP_SLOW_S"))      g_runtime_write_hooks_active = 1;
+    if (getenv("NESRECOMP_TRACE_AA98"))  g_runtime_read_hooks_active = 1;
+    g_sram_fast_write = (s_cached_mapper_type != 40 && !g_runtime_write_hooks_active) ? 1 : 0;
+    mapper_sync_fast_read_pages();
 }
 
 /* Deterministic VBlank simulation: fires NMI every N bus operations.
@@ -1703,6 +1708,12 @@ uint8_t nes_read(uint16_t addr) {
         g_open_bus = v;
         return v;
     }
+    const uint8_t *page = g_fast_read_8k[addr >> 13];
+    if (__builtin_expect(page != NULL, 1)) {
+        uint8_t v = page[addr & 0x1FFFu];
+        g_open_bus = v;
+        return v;
+    }
     return nes_read_slow(addr);
 }
 
@@ -1972,9 +1983,16 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
 }
 
 void nes_write(uint16_t addr, uint8_t val) {
-    if (__builtin_expect(addr < 0x0800u && (addr & 0xFE00u) != 0x0200u && !g_runtime_write_hooks_active, 1)) {
+    if (__builtin_expect(addr < 0x0800u && !g_runtime_write_hooks_active &&
+                         ((addr & 0xFE03u) != 0x0203u || !g_ws_oam_sidecar), 1)) {
         g_open_bus = val;
         g_ram[addr] = val;
+        return;
+    }
+    if (__builtin_expect((addr & 0xE000u) == 0x6000u && g_sram_fast_write, 0)) {
+        g_open_bus = val;
+        g_sram[addr & 0x1FFFu] = val;
+        g_sram_dirty_pending = 1;
         return;
     }
     nes_write_slow(addr, val);

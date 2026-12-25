@@ -45,9 +45,11 @@ void mapper_get_state(MapperState *out) { memset(out, 0, sizeof(*out)); }
 const uint8_t *mapper_get_switchable_bank(void) { return NULL; }
 const uint8_t *mapper_get_fixed_bank(void) { return NULL; }
 uint8_t mapper_peek_prg(uint16_t addr) { (void)addr; return 0; }
+void mapper_sync_fast_read_pages(void) {}
 void mapper_write(uint16_t addr, uint8_t val) { (void)addr; (void)val; }
 int mapper_get_mirroring(void) { return 3; }
 int mapper_is_chr_ram(void) { return 1; }
+uint8_t g_sram_dirty_pending = 0;
 void save_ram_mark_dirty(void) {}
 void nes_foreign_trace_init_dump(void) {}
 void nes_interp_reset_context(void) {}

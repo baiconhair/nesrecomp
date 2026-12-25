@@ -27,9 +27,13 @@ extern uint8_t      g_ppu_nt[0x1000];  /* Nametable RAM $2000-$2FFF */
 extern const uint32_t g_nes_palette[64]; /* Renderer ARGB8888 system palette */
 
 /* ---- Memory Interface ---- */
-extern uint8_t g_open_bus;
-extern int g_runtime_read_hooks_active;
-extern int g_runtime_write_hooks_active;
+extern uint8_t        g_open_bus;
+extern int            g_runtime_read_hooks_active;
+extern int            g_runtime_write_hooks_active;
+extern int            g_ws_oam_sidecar;
+extern const uint8_t *g_fast_read_8k[8];    /* 8KB read pages ($6000-$FFFF); NULL -> slow path */
+extern uint8_t        g_sram_fast_write;    /* 1 when $6000-$7FFF writes can bypass nes_write_slow */
+extern uint8_t        g_sram_dirty_pending; /* set by fast SRAM writes; timestamped in save_ram_tick */
 
 uint8_t nes_read_slow(uint16_t addr);
 void    nes_write_slow(uint16_t addr, uint8_t val);
@@ -41,13 +45,26 @@ static inline uint8_t nes_read(uint16_t addr) {
         g_open_bus = v;
         return v;
     }
+    const uint8_t *page = g_fast_read_8k[addr >> 13];
+    if (__builtin_expect(page != (const uint8_t *)0, 1)) {
+        uint8_t v = page[addr & 0x1FFFu];
+        g_open_bus = v;
+        return v;
+    }
     return nes_read_slow(addr);
 }
 
 static inline void nes_write(uint16_t addr, uint8_t val) {
-    if (__builtin_expect(addr < 0x0800u && (addr & 0xFE00u) != 0x0200u && !g_runtime_write_hooks_active, 1)) {
+    if (__builtin_expect(addr < 0x0800u && !g_runtime_write_hooks_active &&
+                         ((addr & 0xFE03u) != 0x0203u || !g_ws_oam_sidecar), 1)) {
         g_open_bus = val;
         g_ram[addr] = val;
+        return;
+    }
+    if (__builtin_expect((addr & 0xE000u) == 0x6000u && g_sram_fast_write, 0)) {
+        g_open_bus = val;
+        g_sram[addr & 0x1FFFu] = val;
+        g_sram_dirty_pending = 1;
         return;
     }
     nes_write_slow(addr, val);

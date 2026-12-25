@@ -19,6 +19,7 @@ const uint8_t *mapper_get_fixed_bank(void);
  * Safe to call from any context; does not mutate mapper state. */
 uint8_t mapper_peek_prg(uint16_t addr);
 extern const uint8_t *g_mmc3_prg_win[4];
+void mapper_sync_fast_read_pages(void);
 uint32_t mapper_get_chr_epoch(void);
 
 /*

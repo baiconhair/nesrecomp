@@ -73,6 +73,7 @@ static void mapper40_apply_prg(void) {
     memcpy(s_mapper40_prg_high + 0x2000,
            s_prg_data + (size_t)(7 % total8) * 0x2000, 0x2000);
     g_current_bank = g_mapper40_bank_c000_8k >> 1;
+    mapper_sync_fast_read_pages();
 }
 
 /* ── Mapper 1 (MMC1) state ─────────────────────────────────────────────────── */
@@ -158,6 +159,10 @@ static void mmc3_apply_prg(void) {
     g_mmc3_prg_win[1] = bank_a000;
     g_mmc3_prg_win[2] = bank_c000;
     g_mmc3_prg_win[3] = bank_e000;
+    g_fast_read_8k[4] = bank_8000;
+    g_fast_read_8k[5] = bank_a000;
+    g_fast_read_8k[6] = bank_c000;
+    g_fast_read_8k[7] = bank_e000;
 
     /* Expose the 16KB bank index for recompiler dispatch.
      * Recompiler uses 16KB banks (0-15); MMC3 R6 is an 8KB index (0-31).
@@ -324,6 +329,7 @@ static void mmc1_apply_prg(void) {
 
     if (new_bank != g_current_bank) {
         g_current_bank = new_bank;
+        mapper_sync_fast_read_pages();
         if (s_mapper_trace) {
             fprintf(s_mapper_trace, "BANK_SWITCH,bank=%d,PC=?,F=%llu\n",
                     new_bank, (unsigned long long)g_frame_count);
@@ -395,6 +401,7 @@ void mapper_init(const uint8_t *prg_data, int prg_banks,
         fflush(s_mapper_trace);
     }
 
+    mapper_sync_fast_read_pages();
     printf("[Mapper] Init: %d PRG banks, Mapper %d\n", prg_banks, mapper_type);
 }
 
@@ -454,6 +461,7 @@ void mapper_write(uint16_t addr, uint8_t val) {
                 int new_bank = val % s_prg_banks;
                 if (new_bank != g_current_bank) {
                     g_current_bank = new_bank;
+                    mapper_sync_fast_read_pages();
                     if (s_mapper_trace) {
                         fprintf(s_mapper_trace, "UXROM_PRG,bank=%d,F=%llu\n",
                                 new_bank, (unsigned long long)g_frame_count);
@@ -549,6 +557,7 @@ void mapper_write(uint16_t addr, uint8_t val) {
 
             if (new_bank != g_current_bank) {
                 g_current_bank = new_bank;
+                mapper_sync_fast_read_pages();
                 if (s_mapper_trace) {
                     fprintf(s_mapper_trace, "GXROM_PRG,bank32k=%d,bank16k=%d,F=%llu\n",
                             prg_32k, new_bank, (unsigned long long)g_frame_count);
@@ -722,8 +731,47 @@ void mapper_get_mmc3_chr_regs(uint8_t *regs6_out, uint8_t *bank_select_out) {
         *bank_select_out = s_mmc3_bank_select;
 }
 
+void mapper_sync_fast_read_pages(void) {
+    g_fast_read_8k[0] = NULL;
+    g_fast_read_8k[1] = NULL;
+    g_fast_read_8k[2] = NULL;
+    if (s_mapper_type == 40) {
+        int total8 = s_prg_banks * 2;
+        if (s_prg_data && total8 > 0) {
+            g_fast_read_8k[3] = s_prg_data + (size_t)(6 % total8) * 0x2000;
+            g_fast_read_8k[4] = s_prg_data + (size_t)(4 % total8) * 0x2000;
+            g_fast_read_8k[5] = s_prg_data + (size_t)(5 % total8) * 0x2000;
+            g_fast_read_8k[6] = s_prg_data + (size_t)(g_mapper40_bank_c000_8k % total8) * 0x2000;
+            g_fast_read_8k[7] = s_prg_data + (size_t)(7 % total8) * 0x2000;
+        } else {
+            g_fast_read_8k[3] = g_fast_read_8k[4] = g_fast_read_8k[5] =
+            g_fast_read_8k[6] = g_fast_read_8k[7] = NULL;
+        }
+        return;
+    }
+    g_fast_read_8k[3] = g_sram;
+    if (!s_prg_data || s_prg_banks <= 0) {
+        g_fast_read_8k[4] = g_fast_read_8k[5] = g_fast_read_8k[6] = g_fast_read_8k[7] = NULL;
+        return;
+    }
+    if (s_mapper_type == 4) {
+        g_fast_read_8k[4] = g_mmc3_prg_win[0];
+        g_fast_read_8k[5] = g_mmc3_prg_win[1];
+        g_fast_read_8k[6] = g_mmc3_prg_win[2];
+        g_fast_read_8k[7] = g_mmc3_prg_win[3];
+        return;
+    }
+    const uint8_t *sw = mapper_get_switchable_bank();
+    const uint8_t *fx = mapper_get_fixed_bank();
+    g_fast_read_8k[4] = sw;
+    g_fast_read_8k[5] = sw ? (sw + 0x2000) : NULL;
+    g_fast_read_8k[6] = fx;
+    g_fast_read_8k[7] = fx ? (fx + 0x2000) : NULL;
+}
+
 void mapper_set_bank(int bank) {
     g_current_bank = bank;
+    mapper_sync_fast_read_pages();
 }
 
 void mapper_get_state(MapperState *out) {
@@ -783,4 +831,5 @@ void mapper_set_state(const MapperState *in) {
     if (s_mapper_type == 40) {
         mapper40_apply_prg();
     }
+    mapper_sync_fast_read_pages();
 }

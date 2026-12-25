@@ -44,6 +44,7 @@ static char     s_legacy[1024] = "";         /* optional old save path to migrat
 static char     s_path[1024] = "";           /* saves/<title>.srm (absolute) */
 static uint8_t  s_snapshot[SRAM_LEN];        /* last-flushed bytes (dirty check) */
 static int      s_dirty = 0;
+uint8_t         g_sram_dirty_pending = 0;
 static uint64_t s_first_dirty_ms = 0;
 static uint64_t s_last_dirty_ms = 0;
 static int      s_atexit_registered = 0;
@@ -200,17 +201,13 @@ void save_ram_init(const char *default_title, int battery_bit) {
 
 void save_ram_mark_dirty(void) {
     if (!s_active) return;
-    uint64_t now = monotonic_ms();
-    if (!s_dirty) {
-        s_dirty = 1;
-        s_first_dirty_ms = now;
-    }
-    s_last_dirty_ms = now;
+    g_sram_dirty_pending = 1;
 }
 
 void save_ram_sync_snapshot(void) {
     memcpy(s_snapshot, g_sram, SRAM_LEN);
     s_dirty = 0;
+    g_sram_dirty_pending = 0;
     s_first_dirty_ms = 0;
     s_last_dirty_ms = 0;
 }
@@ -228,6 +225,15 @@ void save_ram_flush(void) {
 
 void save_ram_tick(void) {
     if (!s_active) return;
+    if (g_sram_dirty_pending) {
+        g_sram_dirty_pending = 0;
+        uint64_t now_mark = monotonic_ms();
+        if (!s_dirty) {
+            s_dirty = 1;
+            s_first_dirty_ms = now_mark;
+        }
+        s_last_dirty_ms = now_mark;
+    }
     if (!s_dirty) return;
     uint64_t now = monotonic_ms();
     if (memcmp(g_sram, s_snapshot, SRAM_LEN) == 0) {
