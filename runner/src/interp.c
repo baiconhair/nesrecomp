@@ -490,15 +490,28 @@ static NesInterpExit interp_run_ex(uint16_t entry, uint16_t hotspot_pc,
                     (void)nes_read(interp_ea(e->addr_mode, op1, op2));
                 break;
 
-            /* ---- Branches (relative) ---- */
-            case MN_BCC: if (!g_cpu.C) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BCS: if ( g_cpu.C) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BEQ: if ( g_cpu.Z) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BNE: if (!g_cpu.Z) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BMI: if ( g_cpu.N) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BPL: if (!g_cpu.N) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BVC: if (!g_cpu.V) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
-            case MN_BVS: if ( g_cpu.V) next = (uint16_t)(ipc + 2 + (int8_t)op1); break;
+            /* ---- Branches (relative) ----
+             * Match code_generator.c / 6502 hardware: a taken branch costs +1
+             * cycle, plus another +1 if it crosses a 256-byte page boundary. */
+            #define I_BRANCH(cond) do { \
+                if (cond) { \
+                    uint16_t _base = (uint16_t)(ipc + 2); \
+                    uint16_t _tgt  = (uint16_t)(_base + (int8_t)op1); \
+                    int _tc = 1 + (((_base & 0xFF00u) != (_tgt & 0xFF00u)) ? 1 : 0); \
+                    if (_tgt <= ipc) nes_cpu_instruction_boundary(_tgt, _tc); \
+                    else             maybe_trigger_vblank(_tc); \
+                    next = _tgt; \
+                } \
+            } while (0)
+            case MN_BCC: I_BRANCH(!g_cpu.C); break;
+            case MN_BCS: I_BRANCH( g_cpu.C); break;
+            case MN_BEQ: I_BRANCH( g_cpu.Z); break;
+            case MN_BNE: I_BRANCH(!g_cpu.Z); break;
+            case MN_BMI: I_BRANCH( g_cpu.N); break;
+            case MN_BPL: I_BRANCH(!g_cpu.N); break;
+            case MN_BVC: I_BRANCH(!g_cpu.V); break;
+            case MN_BVS: I_BRANCH( g_cpu.V); break;
+            #undef I_BRANCH
 
             /* ---- Jumps / Calls / Returns (the boundary contract) ---- */
             case MN_JSR: {
