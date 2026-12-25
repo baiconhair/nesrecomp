@@ -32,6 +32,7 @@
 #include <stdatomic.h>
 #include "startup_timing.h"
 #include "nes_runtime.h"
+#include "pillarbox_border.h"
 #include "input_script.h"
 #include "logical_input.h"
 #if NESRECOMP_ENABLE_MODS
@@ -756,6 +757,213 @@ static int               s_last_logical_w = 0;
 static int               s_last_logical_h = 0;
 static int               s_tex_h          = 240;
 
+static PillarboxBorderState s_border_state;
+static uint32_t             s_border_pixels[PILLARBOX_TEX_W * PILLARBOX_TEX_H];
+static SDL_Texture         *s_border_tex            = NULL;
+static int                  s_border_logical_active = 0;
+static int                  s_border_rect_valid     = 0;
+static int                  s_cached_out_w          = 0;
+static int                  s_cached_out_h          = 0;
+static int                  s_cached_log_w          = 0;
+static int                  s_cached_log_h          = 0;
+static int                  s_cached_int_scale      = 0;
+static PillarboxRect        s_cached_game_rect      = { 0, 0, 0, 0 };
+
+#if !defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS
+static SDL_Rect            *s_bezel_strips          = NULL;
+static int                  s_bezel_strip_count     = 0;
+static int                  s_bezel_strip_cap       = 0;
+static int                  s_bezel_strip_out_w     = 0;
+static int                  s_bezel_strip_out_h     = 0;
+static int                  s_bezel_strip_gr_x      = 0;
+static int                  s_bezel_strip_gr_w      = 0;
+
+static void bezel_free_strips(void) {
+    free(s_bezel_strips);
+    s_bezel_strips = NULL;
+    s_bezel_strip_count = 0;
+    s_bezel_strip_cap = 0;
+    s_bezel_strip_out_w = 0;
+    s_bezel_strip_out_h = 0;
+    s_bezel_strip_gr_x = 0;
+    s_bezel_strip_gr_w = 0;
+}
+
+static void bezel_ensure_strips(const PillarboxRect *gr, int out_w, int out_h) {
+    if (s_bezel_strip_out_w == out_w && s_bezel_strip_out_h == out_h &&
+        s_bezel_strip_gr_x == gr->x && s_bezel_strip_gr_w == gr->w) {
+        return;
+    }
+    int right_x = gr->x + gr->w;
+    int right_w = out_w - right_x;
+    int rows = (out_h + 2) / 3;
+    int need = rows * (right_w > 0 ? 2 : 1);
+    if (need > s_bezel_strip_cap) {
+        SDL_Rect *nb = (SDL_Rect *)realloc(s_bezel_strips, (size_t)need * sizeof(SDL_Rect));
+        if (!nb) {
+            s_bezel_strip_count = 0;
+            return;
+        }
+        s_bezel_strips = nb;
+        s_bezel_strip_cap = need;
+    }
+    int n = 0;
+    for (int y = 0; y < out_h; y += 3) {
+        SDL_Rect l = { 0, y, gr->x, 1 };
+        s_bezel_strips[n++] = l;
+        if (right_w > 0) {
+            SDL_Rect r = { right_x, y, right_w, 1 };
+            s_bezel_strips[n++] = r;
+        }
+    }
+    s_bezel_strip_count = n;
+    s_bezel_strip_out_w = out_w;
+    s_bezel_strip_out_h = out_h;
+    s_bezel_strip_gr_x = gr->x;
+    s_bezel_strip_gr_w = gr->w;
+}
+#endif
+
+static void border_invalidate_geometry(void) {
+    s_border_rect_valid = 0;
+}
+
+static SDL_Texture *ensure_border_texture(SDL_Renderer *r) {
+    if (!s_border_tex && r) {
+        s_border_tex = SDL_CreateTexture(r, SDL_PIXELFORMAT_ARGB8888,
+                                         SDL_TEXTUREACCESS_STREAMING,
+                                         PILLARBOX_TEX_W, PILLARBOX_TEX_H);
+        if (s_border_tex) {
+            SDL_SetTextureScaleMode(s_border_tex, SDL_ScaleModeLinear);
+        }
+    }
+    return s_border_tex;
+}
+
+static void render_bezel_frame(SDL_Renderer *r, const PillarboxRect *gr,
+                               int out_w, int out_h, int intensity_pct) {
+#if defined(NESRECOMP_HEADLESS) && NESRECOMP_HEADLESS
+    (void)r; (void)gr; (void)out_w; (void)out_h; (void)intensity_pct;
+#else
+    if (!r || !gr || gr->x <= 0) return;
+
+    uint8_t prev_r = 0, prev_g = 0, prev_b = 0, prev_a = 255;
+    SDL_BlendMode prev_blend = SDL_BLENDMODE_NONE;
+    SDL_GetRenderDrawColor(r, &prev_r, &prev_g, &prev_b, &prev_a);
+    SDL_GetRenderDrawBlendMode(r, &prev_blend);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+
+    const float scale = (float)pillarbox_border_clamp_intensity(intensity_pct) / 100.0f;
+
+    /* Subtle horizontal micro-texture across lateral bezel wings only (batched & cached). */
+    const int side_a = (int)(26.0f * scale + 0.5f);
+    if (side_a > 0) {
+        bezel_ensure_strips(gr, out_w, out_h);
+        if (s_bezel_strip_count > 0) {
+            SDL_SetRenderDrawColor(r, 0, 0, 0, (Uint8)side_a);
+            SDL_RenderFillRects(r, s_bezel_strips, s_bezel_strip_count);
+        }
+    }
+
+    /* Recessed CRT casing border thickness proportional to side bar width */
+    int bw = gr->x / 8;
+    if (bw < 4) bw = 4;
+    if (bw > 20) bw = 20;
+    if (bw > gr->x) bw = gr->x;
+
+    const int top_th = (gr->y > 0) ? (gr->y < bw ? gr->y : bw) : 0;
+    const int bot_space = out_h - (gr->y + gr->h);
+    const int bot_bh = (bot_space > 0) ? (bot_space < bw ? bot_space : bw) : 0;
+    const int outer_y = gr->y - top_th;
+    const int outer_h = gr->h + top_th + bot_bh;
+
+    const Uint8 casing_lum = (Uint8)(14.0f + 22.0f * scale);
+    SDL_SetRenderDrawColor(r, casing_lum, casing_lum, (Uint8)(casing_lum + 4), 255);
+    SDL_Rect outer_rects[4];
+    int outer_cnt = 0;
+    outer_rects[outer_cnt++] = (SDL_Rect){ gr->x - bw, outer_y, bw, outer_h };
+    outer_rects[outer_cnt++] = (SDL_Rect){ gr->x + gr->w, outer_y, bw, outer_h };
+    if (top_th > 0) {
+        outer_rects[outer_cnt++] = (SDL_Rect){ gr->x, outer_y, gr->w, top_th };
+    }
+    if (bot_bh > 0) {
+        outer_rects[outer_cnt++] = (SDL_Rect){ gr->x, gr->y + gr->h, gr->w, bot_bh };
+    }
+    SDL_RenderFillRects(r, outer_rects, outer_cnt);
+
+    /* Outer subtle bevel highlight (top/left) and shadow (bottom/right).
+     * Top/bottom strips are skipped when flush with window edges so nothing
+     * draws over the active game picture. */
+    const Uint8 hi_a = (Uint8)(20.0f + 70.0f * scale);
+    const Uint8 sh_a = (Uint8)(60.0f + 120.0f * scale);
+    const int bevel_x = gr->x - bw;
+    const int bevel_w = gr->w + bw * 2;
+
+    SDL_Rect hi_rects[2];
+    int hi_cnt = 0;
+    hi_rects[hi_cnt++] = (SDL_Rect){ bevel_x, outer_y, 1, outer_h };
+    if (top_th > 0) {
+        hi_rects[hi_cnt++] = (SDL_Rect){ bevel_x, outer_y, bevel_w, 1 };
+    }
+    SDL_SetRenderDrawColor(r, 180, 190, 210, hi_a);
+    SDL_RenderFillRects(r, hi_rects, hi_cnt);
+
+    SDL_Rect sh_rects[2];
+    int sh_cnt = 0;
+    sh_rects[sh_cnt++] = (SDL_Rect){ bevel_x + bevel_w - 1, outer_y, 1, outer_h };
+    if (bot_bh > 0) {
+        sh_rects[sh_cnt++] = (SDL_Rect){ bevel_x, outer_y + outer_h - 1, bevel_w, 1 };
+    }
+    SDL_SetRenderDrawColor(r, 0, 0, 0, sh_a);
+    SDL_RenderFillRects(r, sh_rects, sh_cnt);
+
+    /* Crisp recessed inner shadow around the active game picture.
+     * Draw side shadows even in full-height pillarbox mode (gr->y == 0). */
+    static const Uint8 s_inner_alpha[4] = { 170, 115, 70, 35 };
+    for (int i = 0; i < 4; i++) {
+        int off = i + 1;
+        int lx = gr->x - off;
+        int rx = gr->x + gr->w + i;
+        if (lx < 0 || rx >= out_w) break;
+        int sy_top = gr->y - off;
+        int sy_bot = gr->y + gr->h + i;
+        int side_y = sy_top >= 0 ? sy_top : 0;
+        int side_end = sy_bot < out_h ? sy_bot + 1 : out_h;
+        int side_h = side_end - side_y;
+
+        SDL_Rect ring_rects[4];
+        int ring_cnt = 0;
+        if (side_h > 0) {
+            ring_rects[ring_cnt++] = (SDL_Rect){ lx, side_y, 1, side_h };
+            ring_rects[ring_cnt++] = (SDL_Rect){ rx, side_y, 1, side_h };
+        }
+        if (sy_top >= 0) {
+            ring_rects[ring_cnt++] = (SDL_Rect){ gr->x, sy_top, gr->w, 1 };
+        }
+        if (sy_bot < out_h) {
+            ring_rects[ring_cnt++] = (SDL_Rect){ gr->x, sy_bot, gr->w, 1 };
+        }
+        if (ring_cnt > 0) {
+            SDL_SetRenderDrawColor(r, 0, 0, 0, s_inner_alpha[i]);
+            SDL_RenderFillRects(r, ring_rects, ring_cnt);
+        }
+    }
+
+    /* Subtle bright rim inside the bezel lip (only when casing is thick enough). */
+    if (bw >= 6) {
+        SDL_SetRenderDrawColor(r, 200, 210, 225, (Uint8)(16.0f + 42.0f * scale));
+        SDL_Rect rim_rects[2] = {
+            { gr->x - 5, gr->y, 1, gr->h },
+            { gr->x + gr->w + 4, gr->y, 1, gr->h }
+        };
+        SDL_RenderFillRects(r, rim_rects, 2);
+    }
+
+    SDL_SetRenderDrawBlendMode(r, prev_blend);
+    SDL_SetRenderDrawColor(r, prev_r, prev_g, prev_b, prev_a);
+#endif
+}
+
 static void video_alloc_buffers(void) {
     if (s_framebuf) return;
     s_framebuf       = (uint32_t *)calloc(1, VIDEO_BUF_BYTES);
@@ -840,6 +1048,8 @@ static void video_apply_pending(void) {
     printf("[Video] render width %d (%dL + 256 + %dR), aspect %s\n",
            g_render_width, g_widescreen_left, g_widescreen_right,
            nes_video_aspect_name(nes_video_aspect_mode()));
+    s_border_logical_active = 0;
+    border_invalidate_geometry();
 }
 
 static void zapper_on_demand_render(void) {
@@ -1644,11 +1854,13 @@ void nes_vblank_callback(void) {
             exit(0);
         }
         if (ev.type == SDL_WINDOWEVENT &&
-            ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED && s_renderer) {
+            (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+             ev.window.event == SDL_WINDOWEVENT_DISPLAY_CHANGED) && s_renderer) {
             /* Live aspect ("Fit"): only queue the geometry change here; it is
              * applied after this frame's present (video_apply_pending). */
             int out_w = 0, out_h = 0;
             SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
+            border_invalidate_geometry();
             nes_video_on_window_resized(out_w, out_h);
         }
         if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) {
@@ -1729,6 +1941,7 @@ void nes_vblank_callback(void) {
                               ? SDL_WINDOW_FULLSCREEN
                               : SDL_WINDOW_FULLSCREEN_DESKTOP;
             SDL_SetWindowFullscreen(s_window, is_fs ? 0 : want);
+            border_invalidate_geometry();
         }
     }
 
@@ -2591,23 +2804,30 @@ smoke_skip_input:
         int target_log_w = hd_active ? present_w * s_hd_scale : present_w;
         int target_log_h = hd_active ? present_h * s_hd_scale : present_h;
         if (target_log_w != s_last_logical_w || target_log_h != s_last_logical_h) {
-            SDL_RenderSetLogicalSize(s_renderer, target_log_w, target_log_h);
             s_last_logical_w = target_log_w;
             s_last_logical_h = target_log_h;
+            border_invalidate_geometry();
+            if (!s_border_logical_active) {
+                SDL_RenderSetLogicalSize(s_renderer, target_log_w, target_log_h);
+            }
         }
 
-        SDL_RenderClear(s_renderer);
+        /* Upload game texture before deciding border/full-window composition. */
+        SDL_Texture *game_tex = NULL;
+        SDL_Rect game_src_rect = { 0, 0, g_render_width, present_h };
+        const SDL_Rect *game_src_ptr = NULL;
         if (hd_active) {
             /* HD pack active: upscale the native frame + per-pixel side channel
              * into the HD buffer, present the HD texture. (A game-owned wide
              * compositor bypasses the pack: its side channel is native-space.) */
-            SDL_Rect hd_src_rect = {
-                0, src_y * s_hd_scale,
-                g_render_width * s_hd_scale, present_h * s_hd_scale
-            };
+            game_src_rect.x = 0;
+            game_src_rect.y = src_y * s_hd_scale;
+            game_src_rect.w = g_render_width * s_hd_scale;
+            game_src_rect.h = present_h * s_hd_scale;
+            game_src_ptr = &game_src_rect;
             hdpack_upscale(present, g_render_width, s_hd_buf);
             SDL_UpdateTexture(s_hd_texture, NULL, s_hd_buf, g_render_width * s_hd_scale * 4);
-            SDL_RenderCopy(s_renderer, s_hd_texture, &hd_src_rect, NULL);
+            game_tex = s_hd_texture;
         } else {
             if (present_h > s_tex_h) {
                 SDL_DestroyTexture(s_texture);
@@ -2623,11 +2843,95 @@ smoke_skip_input:
             if (present_h == s_tex_h) {
                 /* Full-texture upload/copy avoids bilinear edge bleed on overscan rows. */
                 SDL_UpdateTexture(s_texture, NULL, vis_ptr, g_render_width * 4);
-                SDL_RenderCopy(s_renderer, s_texture, NULL, NULL);
+                game_src_ptr = NULL;
             } else {
-                SDL_Rect dst_rect = { 0, 0, g_render_width, present_h };
-                SDL_UpdateTexture(s_texture, &dst_rect, vis_ptr, g_render_width * 4);
-                SDL_RenderCopy(s_renderer, s_texture, &dst_rect, NULL);
+                game_src_rect.x = 0;
+                game_src_rect.y = 0;
+                game_src_rect.w = g_render_width;
+                game_src_rect.h = present_h;
+                SDL_UpdateTexture(s_texture, &game_src_rect, vis_ptr, g_render_width * 4);
+                game_src_ptr = &game_src_rect;
+            }
+            game_tex = s_texture;
+        }
+
+        int use_border = 0;
+        int out_w = 0, out_h = 0;
+        PillarboxRect game_rect = { 0, 0, 0, 0 };
+        const int border_style = g_nes_config.pillarbox_border;
+        const int use_int_scale = (g_nes_config.integer_scale && !hd_active) ? 1 : 0;
+        if (border_style != PILLARBOX_BORDER_OFF) {
+            if (!s_border_rect_valid ||
+                s_cached_log_w != target_log_w ||
+                s_cached_log_h != target_log_h ||
+                s_cached_int_scale != use_int_scale) {
+                if (SDL_GetRendererOutputSize(s_renderer, &s_cached_out_w, &s_cached_out_h) == 0 &&
+                    s_cached_out_w > 0 && s_cached_out_h > 0) {
+                    s_cached_log_w = target_log_w;
+                    s_cached_log_h = target_log_h;
+                    s_cached_int_scale = use_int_scale;
+                    pillarbox_compute_game_rect(s_cached_out_w, s_cached_out_h,
+                                                target_log_w, target_log_h,
+                                                use_int_scale, &s_cached_game_rect);
+                    s_border_rect_valid = 1;
+                }
+            }
+            if (s_border_rect_valid) {
+                out_w = s_cached_out_w;
+                out_h = s_cached_out_h;
+                game_rect = s_cached_game_rect;
+                if (game_rect.x > 0) {
+                    use_border = 1;
+                }
+            }
+        }
+
+        if (use_border) {
+            SDL_Texture *btex = ensure_border_texture(s_renderer);
+            const uint32_t *vis_ptr = present + (size_t)src_y * g_render_width;
+            if (!s_border_logical_active) {
+                SDL_RenderSetIntegerScale(s_renderer, SDL_FALSE);
+                SDL_RenderSetLogicalSize(s_renderer, 0, 0);
+                s_border_logical_active = 1;
+            }
+            if (btex) {
+                if (pillarbox_border_render(&s_border_state, vis_ptr,
+                                            g_render_width, present_h,
+                                            border_style,
+                                            g_nes_config.border_intensity,
+                                            s_border_pixels)) {
+                    SDL_UpdateTexture(btex, NULL, s_border_pixels, PILLARBOX_TEX_W * 4);
+                }
+                SDL_RenderCopy(s_renderer, btex, NULL, NULL);
+            } else {
+                SDL_RenderClear(s_renderer);
+            }
+            SDL_Rect dst_game = { game_rect.x, game_rect.y, game_rect.w, game_rect.h };
+            if (game_tex) {
+                SDL_RenderCopy(s_renderer, game_tex, game_src_ptr, &dst_game);
+            }
+            if (border_style == PILLARBOX_BORDER_BEZEL) {
+                render_bezel_frame(s_renderer, &game_rect, out_w, out_h,
+                                   g_nes_config.border_intensity);
+            }
+            /* Only restore logical size when an OSD toast needs logical coords. */
+            if (s_osd_msg[0] != '\0') {
+                SDL_RenderSetLogicalSize(s_renderer, target_log_w, target_log_h);
+                SDL_RenderSetIntegerScale(s_renderer, use_int_scale ? SDL_TRUE : SDL_FALSE);
+                s_border_logical_active = 0;
+            }
+        } else {
+            if (s_border_state.initialized) {
+                pillarbox_border_reset(&s_border_state);
+            }
+            if (s_border_logical_active) {
+                SDL_RenderSetLogicalSize(s_renderer, target_log_w, target_log_h);
+                SDL_RenderSetIntegerScale(s_renderer, use_int_scale ? SDL_TRUE : SDL_FALSE);
+                s_border_logical_active = 0;
+            }
+            SDL_RenderClear(s_renderer);
+            if (game_tex) {
+                SDL_RenderCopy(s_renderer, game_tex, game_src_ptr, NULL);
             }
         }
         osd_toast_render(s_renderer);
@@ -3288,6 +3592,10 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     controller_shutdown();
     if (s_hd_texture) { SDL_DestroyTexture(s_hd_texture); s_hd_texture = NULL; }
     free(s_hd_buf); s_hd_buf = NULL; hdpack_unload();
+#if !defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS
+    bezel_free_strips();
+#endif
+    if (s_border_tex) { SDL_DestroyTexture(s_border_tex); s_border_tex = NULL; }
     if (s_texture) { SDL_DestroyTexture(s_texture); s_texture = NULL; }
     if (s_renderer) { SDL_DestroyRenderer(s_renderer); s_renderer = NULL; }
     if (s_window) { SDL_DestroyWindow(s_window); s_window = NULL; }
@@ -3331,6 +3639,8 @@ void runner_set_crt_aspect(int enabled) {
     if (s_renderer) {
         int vis_h = present_visible_height();
         int log_w = present_logical_width(g_render_width, vis_h);
+        s_border_logical_active = 0;
+        border_invalidate_geometry();
         if (s_hd_texture && hdpack_active()) {
             SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
             s_last_logical_w = log_w * s_hd_scale;
@@ -3348,6 +3658,8 @@ void runner_set_overscan_crop(int enabled) {
     if (s_renderer) {
         int vis_h = present_visible_height();
         int log_w = present_logical_width(g_render_width, vis_h);
+        s_border_logical_active = 0;
+        border_invalidate_geometry();
         if (s_texture && s_tex_h != vis_h) {
             SDL_DestroyTexture(s_texture);
             s_tex_h = vis_h;
@@ -3374,6 +3686,39 @@ void runner_set_palette(int kind) {
     if (kind < 0 || kind > 2) kind = 0;
     g_nes_config.palette = kind;
     color_lut_set((NesPaletteKind)kind);
+}
+
+void runner_set_pillarbox_border(int style) {
+    if (style < 0 || style >= PILLARBOX_BORDER_COUNT) style = PILLARBOX_BORDER_OFF;
+    if (g_nes_config.pillarbox_border != style) {
+        g_nes_config.pillarbox_border = style;
+        pillarbox_border_reset(&s_border_state);
+    }
+}
+
+void runner_set_border_intensity(int pct) {
+    g_nes_config.border_intensity = pillarbox_border_clamp_intensity(pct);
+}
+
+int runner_pillarbox_active(void) {
+    if (!s_renderer) return 0;
+    int log_w = s_last_logical_w;
+    int log_h = s_last_logical_h;
+    if (log_w <= 0 || log_h <= 0) {
+        int vis_h = present_visible_height();
+        int hd_on = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+        log_w = present_logical_width(g_render_width, vis_h) * (hd_on ? s_hd_scale : 1);
+        log_h = vis_h * (hd_on ? s_hd_scale : 1);
+    }
+    int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+    int use_int_scale = (g_nes_config.integer_scale && !hd_active) ? 1 : 0;
+    int out_w = 0, out_h = 0;
+    if (SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h) != 0 || out_w <= 0 || out_h <= 0) {
+        return 0;
+    }
+    PillarboxRect gr = { 0, 0, 0, 0 };
+    pillarbox_compute_game_rect(out_w, out_h, log_w, log_h, use_int_scale, &gr);
+    return gr.x > 0 ? 1 : 0;
 }
 
 void runner_set_aspect_mode(int mode) {

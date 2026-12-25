@@ -3,6 +3,7 @@
  */
 #include "config.h"
 #include "logical_input.h"
+#include "pillarbox_border.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -73,6 +74,7 @@ NesConfig g_nes_config = {
     /*window_scale*/ 3, /*fullscreen*/ 0, /*integer_scale*/ 1, /*linear_filter*/ 0,
     /*renderer*/ 0, /*widescreen*/ 0,
     /*aspect_mode*/ 0, /*zoom_mode*/ 0, /*crt_aspect*/ 0, /*overscan_crop*/ 0, /*palette*/ 0,
+    /*pillarbox_border*/ 0, /*border_intensity*/ 50,
     /*volume*/ 100, /*stereo_sfx*/ 0, /*stereo_sfx_width*/ 75,
     /*player_src*/ { 3, 2, 2, 2 }, /*deadzone*/ { 30, 30, 30, 30 },
     /*skip_launcher*/ 0,
@@ -91,6 +93,7 @@ void config_set_defaults(NesConfig *c) {
         3, 0, 1, 0,
         0, 0,
         0, 0, 0, 0, 0,
+        0, 50,
         100, 0, 75,
         { 3, 2, 2, 2 }, { 30, 30, 30, 30 },
         0,
@@ -189,6 +192,21 @@ void config_load(const char *path) {
             else if (!strcasecmp(valstr, "fbx"))  g_nes_config.palette = 2;
             else                                  g_nes_config.palette = clampi(val, 0, 2);
         }
+        else if (!strcmp(key, "PillarboxBorder")) {
+            int parsed = 0;
+            if (pillarbox_border_from_name(valstr, &parsed))
+                g_nes_config.pillarbox_border = parsed;
+        }
+        else if (!strcmp(key, "BorderIntensity")) {
+            char *end = NULL;
+            long v = strtol(valstr, &end, 10);
+            if (end != valstr && *end == '\0') {
+                g_nes_config.border_intensity = clampi((int)v, 0, 100);
+            } else {
+                fprintf(stderr, "[Config] Invalid BorderIntensity '%s'; keeping %d\n",
+                        valstr, g_nes_config.border_intensity);
+            }
+        }
         else if (!strcmp(key, "Volume"))        g_nes_config.volume        = clampi(val, 0, 100);
         else if (!strcmp(key, "StereoSfx"))     g_nes_config.stereo_sfx    = val ? 1 : 0;
         else if (!strcmp(key, "StereoSfxWidth")) g_nes_config.stereo_sfx_width = clampi(val, 0, 100);
@@ -260,6 +278,8 @@ void config_save(const char *path) {
         const char *pal_name = (c->palette == 1) ? "2c02" : (c->palette == 2) ? "fbx" : "raw";
         fprintf(f, "Palette = %s\n",   pal_name);
     }
+    fprintf(f, "PillarboxBorder = %s\n", pillarbox_border_name(c->pillarbox_border));
+    fprintf(f, "BorderIntensity = %d\n", c->border_intensity);
     fprintf(f, "HdPackEnabled = %d\n", c->hdpack_enabled);
     fprintf(f, "HdPackDir = %s\n",     c->hdpack_dir);
     fprintf(f, "[Audio]\n");

@@ -22,6 +22,8 @@ typedef struct {
     int crt_aspect;       /* 0 pixel-perfect 1:1 (256x240), 1 4:3 CRT (320x240); default 0 */
     int overscan_crop;    /* 0 full 240p, 1 crop 8px top + 8px bottom (224p); default 0 */
     int palette;          /* NesPaletteKind: 0 raw, 1 2c02, 2 fbx; default 0 */
+    int pillarbox_border; /* PillarboxBorderStyle: 0 off, 1 blur, 2 gradient, 3 bezel; default 0 */
+    int border_intensity; /* 0..100 brightness/intensity for pillarbox borders; default 50 */
 
     /* Audio (always on) */
     int volume;           /* 0..100; default 100 */

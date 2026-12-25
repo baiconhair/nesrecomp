@@ -578,6 +578,11 @@ void runner_screenshot(const char *path);
  * savestate status toasts). No-op on Android and headless runs. */
 void runner_osd_toast(const char *msg, uint32_t duration_ms);
 
+/* Pillarbox procedural side border controls (0 off, 1 blur, 2 gradient, 3 bezel). */
+void runner_set_pillarbox_border(int style);
+void runner_set_border_intensity(int pct);
+int  runner_pillarbox_active(void);
+
 /* Current switchable PRG bank (set by mapper_write) */
 extern int g_current_bank;
 
