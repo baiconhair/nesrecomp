@@ -630,7 +630,10 @@ static uint32_t s_frame_budget = OPS_PER_FRAME;  /* current frame's integer cycl
 static uint32_t s_oc_extra = 0;       /* configured bonus cycles per frame */
 static uint32_t s_oc_free  = 0;       /* remaining bonus in the current frame */
 static uint64_t s_oc_used_total = 0;  /* diagnostics */
+static void runtime_sync_fast_cycles(void);
+
 void runtime_set_overclock_pct(int pct) {
+    runtime_sync_fast_cycles();
     if (pct < 0) pct = 0; if (pct > 400) pct = 400;
     s_oc_extra = (uint32_t)((uint64_t)OPS_PER_FRAME * (uint32_t)pct / 100u);
     if (!s_oc_extra) s_oc_free = 0;
@@ -1023,12 +1026,97 @@ static void set_guest_execution_point(uint16_t cpu_pc, int tick_charged) {
 /* [LOOP] trace state (NESRECOMP_TRACE_LOOP) */
 static unsigned     s_loop_iters   = 0;
 static uint16_t     s_loop_last_pc = 0;
+static int          s_loop_state   = -1;   /* -1 uninit, 0 off, 1 on */
+static long long    s_hang_deadline = -2;  /* -2 uninit, -1 disabled, >0 epoch */
+
+/* ---- Fast next-event cycle countdown slice (Category A: 100% bit-exact) ----
+ * Collapses nes_instruction_boundary -> nes_cpu_instruction_boundary ->
+ * maybe_trigger_vblank -> maybe_deliver_irq into a single countdown decrement
+ * for up to min(frame_budget - s_ops_count, s_oc_free, apu_next_cpu_event)
+ * cycles. Synced lazily before any I/O, DMA, mapper write, savestate, or event. */
+static uint32_t     s_fast_cyc_avail   = 0; /* cycles safe to consume inline (< safe_rem) */
+static uint32_t     s_fast_slice_avail = 0; /* starting value of s_fast_cyc_avail */
+static uint16_t     s_fast_pc          = 0;
+static uint16_t     s_fast_wb          = 0;
+static uint8_t      s_fast_pc_mode     = 0; /* 0=clean, 1=cpu_pc, 2=gen_pc+s_fast_wb */
+static uint8_t      s_fast_is_oc       = 0; /* 1=burning s_oc_free, 0=normal frame cycles */
+static uint8_t      s_fast_mapper_8k   = 0; /* cached (mapper == 4 || mapper == 40) */
+
+static void runtime_sync_fast_cycles(void) {
+    uint8_t mode = s_fast_pc_mode;
+    if (mode != 0) {
+        uint16_t pc = s_fast_pc;
+        if (mode == 2 && pc >= 0x8000 && s_fast_mapper_8k) {
+            pc = (uint16_t)(s_fast_wb | (pc & 0x1FFF));
+        }
+        s_guest_pc = pc;
+        s_guest_pc_valid = 1;
+        s_guest_tick_charged = 1;
+        s_fast_pc_mode = 0;
+    }
+    uint32_t elapsed = s_fast_slice_avail - s_fast_cyc_avail;
+    if (elapsed > 0) {
+        if (s_fast_is_oc) {
+            s_oc_free = (elapsed >= s_oc_free) ? 0 : (s_oc_free - elapsed);
+            s_oc_used_total += elapsed;
+        } else {
+            apu_clock_cycles((int)elapsed);
+            s_ops_count         += elapsed;
+            g_nes_cycles        += elapsed;
+            s_dbg_cycles_ticked += elapsed;
+        }
+    }
+    s_fast_cyc_avail = 0;
+    s_fast_slice_avail = 0;
+    s_fast_is_oc = 0;
+}
+
+static void runtime_arm_fast_slice(void) {
+    s_fast_cyc_avail = 0;
+    s_fast_slice_avail = 0;
+    s_fast_is_oc = 0;
+#ifdef NESRECOMP_ENABLE_CPU_BOUNDARY_HOOK
+    return;
+#endif
+    if (s_unclocked_depth || s_skip_next_boundary_tick || s_dotclock < 0 ||
+        s_loop_state != 0 || s_hang_deadline != -1 || g_dot_ppu_on)
+        return;
+    int mapper = get_cached_mapper_type();
+    if (mapper == 40) return;
+    if (s_oam_dma_stall != 0) return;
+    if (apu_irq_asserted() || mapper_irq_asserted()) return;
+
+    uint32_t safe_rem = 0;
+    if (s_oc_free > 0) {
+        if (apu_cycles_until_next_cpu_event() <= 0) return;
+        safe_rem = s_oc_free;
+        s_fast_is_oc = 1;
+    } else {
+        if (s_ops_count >= s_frame_budget) return;
+        safe_rem = s_frame_budget - s_ops_count;
+        int32_t apu_rem = apu_cycles_until_next_cpu_event();
+        if (apu_rem <= 1) return;
+        if ((uint32_t)apu_rem < safe_rem) safe_rem = (uint32_t)apu_rem;
+        s_fast_is_oc = 0;
+    }
+    s_fast_mapper_8k = (mapper == 4 || mapper == 40) ? 1 : 0;
+    if (safe_rem > 1) {
+        s_fast_cyc_avail = safe_rem - 1;
+        s_fast_slice_avail = safe_rem - 1;
+    }
+}
 
 __attribute__((weak)) void game_on_cpu_boundary(uint16_t cpu_pc) {
     (void)cpu_pc;
 }
 
-void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
+static void maybe_trigger_vblank_slow(int cycles);
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void nes_cpu_instruction_boundary_slow(uint16_t cpu_pc, int cycles) {
+    runtime_sync_fast_cycles();
     if (s_unclocked_depth) return;
     set_guest_execution_point(cpu_pc, 1);
 #ifdef NESRECOMP_ENABLE_CPU_BOUNDARY_HOOK
@@ -1043,7 +1131,6 @@ void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
      * title-screen init (mode 0), $8765 = play loop body, $819B = main-mode
      * dispatch. Counted once per frame; emitted from the post-NMI hook. */
     {
-        static int s_loop_state = -1;
         if (s_loop_state < 0) s_loop_state = getenv("NESRECOMP_TRACE_LOOP") ? 1 : 0;
         if (s_loop_state == 1) {
             static uint64_t s_seen_frame = 0;
@@ -1063,10 +1150,23 @@ void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
             }
         }
     }
-    maybe_trigger_vblank(cycles);
+    maybe_trigger_vblank_slow(cycles);
 }
 
-void nes_instruction_boundary(uint16_t gen_pc, int cycles) {
+void nes_cpu_instruction_boundary(uint16_t cpu_pc, int cycles) {
+    if (__builtin_expect((uint32_t)(cycles - 1) < s_fast_cyc_avail, 1)) {
+        s_fast_cyc_avail -= (uint32_t)cycles;
+        s_fast_pc = cpu_pc;
+        s_fast_pc_mode = 1;
+        return;
+    }
+    nes_cpu_instruction_boundary_slow(cpu_pc, cycles);
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void nes_instruction_boundary_slow(uint16_t gen_pc, int cycles) {
     uint16_t cpu_pc = gen_pc;
     /* Only the 8KB-window mappers compile physical bank layouts whose
      * generated PC must be projected through the live CPU window. Other
@@ -1076,10 +1176,22 @@ void nes_instruction_boundary(uint16_t gen_pc, int cycles) {
     int mapper = get_cached_mapper_type();
     if ((mapper == 4 || mapper == 40) && gen_pc >= 0x8000)
         cpu_pc = (uint16_t)(g_code_window_base | (gen_pc & 0x1FFF));
-    nes_cpu_instruction_boundary(cpu_pc, cycles);
+    nes_cpu_instruction_boundary_slow(cpu_pc, cycles);
+}
+
+void nes_instruction_boundary(uint16_t gen_pc, int cycles) {
+    if (__builtin_expect((uint32_t)(cycles - 1) < s_fast_cyc_avail, 1)) {
+        s_fast_cyc_avail -= (uint32_t)cycles;
+        s_fast_pc = gen_pc;
+        s_fast_wb = g_code_window_base;
+        s_fast_pc_mode = 2;
+        return;
+    }
+    nes_instruction_boundary_slow(gen_pc, cycles);
 }
 
 void runtime_begin_frame_callback(void) {
+    runtime_sync_fast_cycles();
     if (s_frame_callback_depth++ == 0) {
         s_frame_resume_pc = s_guest_pc;
         s_frame_resume_valid = s_guest_pc_valid;
@@ -1088,6 +1200,7 @@ void runtime_begin_frame_callback(void) {
 }
 
 int runtime_end_frame_callback(void) {
+    runtime_sync_fast_cycles();
     if (s_frame_callback_depth > 0)
         s_frame_callback_depth--;
     if (s_frame_callback_depth == 0) {
@@ -1098,6 +1211,7 @@ int runtime_end_frame_callback(void) {
 }
 
 int runtime_get_savestate_resume(uint16_t *pc, int *tick_charged) {
+    runtime_sync_fast_cycles();
     if (s_frame_callback_depth > 0 && s_frame_resume_valid) {
         if (pc) *pc = s_frame_resume_pc;
         if (tick_charged) *tick_charged = s_frame_resume_tick_charged;
@@ -1138,6 +1252,7 @@ int runtime_take_guest_resume(uint16_t *pc, int *tick_charged) {
 }
 
 void runtime_begin_unclocked(void) {
+    runtime_sync_fast_cycles();
     if (s_unclocked_depth++ == 0) {
         s_unclocked_saved_pc = s_guest_pc;
         s_unclocked_saved_valid = s_guest_pc_valid;
@@ -1146,6 +1261,7 @@ void runtime_begin_unclocked(void) {
 }
 
 void runtime_end_unclocked(void) {
+    runtime_sync_fast_cycles();
     if (s_unclocked_depth && --s_unclocked_depth == 0) {
         s_guest_pc = s_unclocked_saved_pc;
         s_guest_pc_valid = s_unclocked_saved_valid;
@@ -1153,7 +1269,11 @@ void runtime_end_unclocked(void) {
     }
 }
 
-void maybe_trigger_vblank(int cycles) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void maybe_trigger_vblank_slow(int cycles) {
+    runtime_sync_fast_cycles();
     if (s_unclocked_depth) return;
 
     /* Rung 2: one-time dot-clock init. Dot-accurate frame length is the DEFAULT
@@ -1176,6 +1296,7 @@ void maybe_trigger_vblank(int cycles) {
         s_oc_free = (c >= s_oc_free) ? 0 : s_oc_free - c;
         s_oc_used_total += c;
         maybe_deliver_irq();      /* already-pending IRQs still deliverable */
+        runtime_arm_fast_slice();
         return;
     }
 
@@ -1215,7 +1336,6 @@ void maybe_trigger_vblank(int cycles) {
      * per frame), so probe the wall clock here on the instruction stream and
      * dump the dispatch ring + vblank state before exiting. Off by default. */
     {
-        static long long s_hang_deadline = -2;   /* -2 uninit, -1 disabled */
         if (s_hang_deadline == -2) {
             const char *e = getenv("NESRECOMP_HANG_TIMEOUT_S");
             s_hang_deadline = (e && *e) ? (long long)time(NULL) + atoll(e) : -1;
@@ -1260,7 +1380,10 @@ void maybe_trigger_vblank(int cycles) {
     /* Dot-accurate PPU (opt-in): paint visible scanlines incrementally as the
      * CPU sweeps the frame's cycle budget. No-op unless NESRECOMP_DOT_PPU set. */
     if (g_dot_ppu_on) ppu_dot_advance(s_ops_count);
-    if (s_ops_count < s_frame_budget) return;
+    if (s_ops_count < s_frame_budget) {
+        runtime_arm_fast_slice();
+        return;
+    }
     if (s_vblank_depth >= MAX_VBLANK_DEPTH) { s_dbg_max_depth_skips++; return; }
 
     /* Frame budget exhausted.
@@ -1346,6 +1469,15 @@ void maybe_trigger_vblank(int cycles) {
             maybe_fire_pending_vblank();
         }
     }
+    runtime_arm_fast_slice();
+}
+
+void maybe_trigger_vblank(int cycles) {
+    if (__builtin_expect((uint32_t)(cycles - 1) < s_fast_cyc_avail, 1)) {
+        s_fast_cyc_avail -= (uint32_t)cycles;
+        return;
+    }
+    maybe_trigger_vblank_slow(cycles);
 }
 
 /* Called from watchdog_check() at backward branch (loop back-edge) points.
@@ -1353,6 +1485,7 @@ void maybe_trigger_vblank(int cycles) {
  * the game's state is consistent (correct bank mapped, ZP set up, etc.). */
 void maybe_fire_pending_vblank(void) {
     if (!s_vblank_pending) return;
+    runtime_sync_fast_cycles();
     s_vblank_pending = 0;
     nes_fring_push('V', nes_fring_shadow_digest());
     g_frame_boundary_cyc = g_nes_cycles;   /* true frame-length ruler (pre-handler) */
@@ -1476,8 +1609,9 @@ static uint8_t nes_read_inner(uint16_t addr) {
         }
         return v;
     }
-    if (addr >= 0x2000 && addr <= 0x3FFF) return ppu_read_reg(0x2000 + (addr & 7));
+    if (addr >= 0x2000 && addr <= 0x3FFF) { runtime_sync_fast_cycles(); return ppu_read_reg(0x2000 + (addr & 7)); }
     if (addr >= 0x4000 && addr <= 0x401F) {
+        runtime_sync_fast_cycles();
         if (addr == 0x4015) return apu_read_status();
         if (addr == 0x4016) {
             if (getenv("NESRECOMP_TRACE_CTRL4016"))
@@ -1741,10 +1875,11 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
         uint16_t a = addr & 0x07FF;
         if (g_ws_oam_sidecar && ((a & 0x0700) == 0x0200 || (a & 0x0700) == 0x0300) && (a & 3) == 3)
             ws_sidecar_track(a, val);
-        if (s_ww_state != 0) wram_write_watch(a, g_ram[a], val);
+        if (s_ww_state != 0) { runtime_sync_fast_cycles(); wram_write_watch(a, g_ram[a], val); }
         g_ram[a] = val; return;
     }
     if (addr >= 0x2000 && addr <= 0x3FFF) {
+        runtime_sync_fast_cycles();
         /* [AA98W] NESRECOMP_TRACE_AA98: PPU-register writes issued from the
          * script engine's $AA9E-$AAE6 range (blob stream handler). Shows the
          * value, the write-latch toggle, t/v address, and the ZP pointers the
@@ -1772,6 +1907,7 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
         ppu_write_reg(0x2000 + (addr & 7), val); return;
     }
     if (addr == 0x4014) {
+        runtime_sync_fast_cycles();
         uint16_t src = (uint16_t)val << 8;
         for (int i = 0; i < 256; i++) g_ppu_oam[i] = nes_read(src + i);
         if (val < 0x08) nes_fring_set_dma_page(val);
@@ -1802,6 +1938,7 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
         return;
     }
     if (addr == 0x4016) {
+        runtime_sync_fast_cycles();
         if (getenv("NESRECOMP_TRACE_CTRL4016"))
             fprintf(stderr, "[CTRLW] f=%llu pc=%04X val=%02X\n",
                     (unsigned long long)g_frame_count, s_guest_pc, val);
@@ -1815,6 +1952,7 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
         return;
     }
     if (addr >= 0x4000 && addr <= 0x401F) {
+        runtime_sync_fast_cycles();
         apu_trace_push(g_nes_cycles, addr, val);
         apu_write(addr, val);
         return;
@@ -1823,14 +1961,14 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
         /* Mapper 40 maps PRG ROM into this window; writes are not SRAM. */
         if (get_cached_mapper_type() == 40) return;
         uint8_t *slot = &g_sram[addr - 0x6000];
-        if (s_ww_state != 0) wram_write_watch(addr, *slot, val);
+        if (s_ww_state != 0) { runtime_sync_fast_cycles(); wram_write_watch(addr, *slot, val); }
         if (*slot != val) {
             *slot = val;
             save_ram_mark_dirty();
         }
         return;
     }
-    if (addr >= 0x8000) { mapper_write(addr, val); return; }
+    if (addr >= 0x8000) { runtime_sync_fast_cycles(); mapper_write(addr, val); return; }
 }
 
 void nes_write(uint16_t addr, uint8_t val) {
@@ -2270,6 +2408,7 @@ typedef struct {
 } RuntimeStateBlob;
 
 int runtime_get_state_blob(uint8_t *buf, int cap) {
+    runtime_sync_fast_cycles();
     RuntimeStateBlob s;
     if (!buf || cap < (int)sizeof(s)) return 0;
     memset(&s, 0, sizeof(s));
@@ -2315,6 +2454,10 @@ int runtime_get_state_blob(uint8_t *buf, int cap) {
 }
 
 int runtime_set_state_blob(const uint8_t *buf, int len) {
+    s_fast_cyc_avail = 0;
+    s_fast_slice_avail = 0;
+    s_fast_pc_mode = 0;
+    s_fast_is_oc = 0;
     RuntimeStateBlob s;
     if (!buf || len != (int)sizeof(s)) return 0;
     memcpy(&s, buf, sizeof(s));
@@ -2739,6 +2882,7 @@ static int32_t s_tail_pending = -1;
 static int     s_tail_caller  = -1;
 
 void runtime_prepare_guest_resume(uint16_t pc, int tick_charged) {
+    runtime_sync_fast_cycles();
     extern uint16_t g_rts_target;
 
     /* Everything below here was host-only bookkeeping for native frames that
@@ -3642,6 +3786,7 @@ static void digest_u64(Crc32Context *c, uint64_t v) {
 }
 
 uint32_t nes_runtime_state_digest(void) {
+    runtime_sync_fast_cycles();
     Crc32Context c; MapperState m; uint8_t apu_blob[512]; int apu_size; crc32_begin(&c);
     digest_u8(&c,g_cpu.A);digest_u8(&c,g_cpu.X);digest_u8(&c,g_cpu.Y);
     digest_u8(&c,g_cpu.S);digest_u8(&c,g_cpu.P);digest_u8(&c,g_cpu.N);
@@ -3670,6 +3815,7 @@ uint32_t nes_runtime_state_digest(void) {
 }
 
 void runtime_session_reset(void) {
+    s_fast_cyc_avail = 0; s_fast_slice_avail = 0; s_fast_pc_mode = 0; s_fast_is_oc = 0;
     g_frame_count=0;g_nes_cycles=0;g_bail_active=0;
     g_ppuctrl=g_ppumask=g_ppustatus=g_oamaddr=0;
     g_ppuscroll_x=g_ppuscroll_y=0;g_ppuaddr=0;g_ppuaddr_latch=0;g_ppudata_buf=0;

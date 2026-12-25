@@ -1274,6 +1274,17 @@ bool apu_irq_asserted(void) {
     return s_dmc.irq_flag || s_fc_irq_flag;
 }
 
+int32_t apu_cycles_until_next_cpu_event(void) {
+    if (!s_timer_periods_ready) {
+        refresh_timer_periods();
+        s_timer_periods_ready = 1;
+        apu_recompute_next_cpu_event();
+    }
+    if (s_dmc_stall != 0 || s_dmc.irq_flag || s_fc_irq_flag) return 0;
+    int32_t rem = s_apu_next_cpu_event - s_apu_pending;
+    return (rem > 0) ? rem : 0;
+}
+
 /* Rollback resim: the output ring's producer position, and a rewind to it.
  * Only presentation -- the samples a replay would otherwise queue a second
  * time. No channel, timer or IRQ state is touched. */

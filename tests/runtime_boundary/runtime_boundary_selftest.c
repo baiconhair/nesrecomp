@@ -33,6 +33,7 @@ int g_recomp_stack_top = 0;
 void apu_init(void) {}
 void apu_clock_cycles(int cycles) { (void)cycles; }
 int apu_take_dmc_stall(void) { return 0; }
+int32_t apu_cycles_until_next_cpu_event(void) { return 1000000; }
 int apu_irq_asserted(void) { return 0; }
 int apu_get_state_blob(uint8_t *buf, int cap) { (void)buf; (void)cap; return 0; }
 uint8_t apu_read_status(void) { return 0; }

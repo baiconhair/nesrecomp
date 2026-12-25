@@ -37,6 +37,10 @@ void    apu_clock_cycles(int cpu_cycles);
 /* Drain the accumulated DMC DMA cycle-steal (4 CPU cycles per sample-byte
  * fetch), to be added to the CPU frame budget. Returns 0 when DMC is idle. */
 int     apu_take_dmc_stall(void);
+/* Exact CPU cycles remaining until the APU could assert an IRQ or DMC DMA
+ * stall (0 if a stall or IRQ is already pending/imminent). Used by runtime.c
+ * to safely batch instruction-boundary cycle countdowns. */
+int32_t apu_cycles_until_next_cpu_event(void);
 
 /* True while any APU interrupt source is asserting the CPU IRQ line:
  * the DMC sample-end flag ($4010 bit 7 path) or the frame-counter flag.
