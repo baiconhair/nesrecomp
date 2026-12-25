@@ -447,7 +447,12 @@ static int headless_run_active(void) {
     return s_smoke_frames > 0 || s_benchmark_frames > 0 || s_script_path != NULL;
 }
 
+static uint64_t s_benchmark_interp_instrs_start = 0;
+
 static void benchmark_breakdown_reset(void) {
+    NesInterpStats ist;
+    nes_interp_get_stats(&ist);
+    s_benchmark_interp_instrs_start = ist.instrs_total;
     s_benchmark_callback_ticks = 0;
     s_benchmark_nmi_ticks = 0;
     s_benchmark_post_nmi_ticks = 0;
@@ -1713,6 +1718,13 @@ static void benchmark_write_results(Uint64 end_counter) {
     fprintf(f, "  \"fps\": %.3f,\n", fps);
     fprintf(f, "  \"render_width\": %d,\n", g_render_width);
     fprintf(f, "  \"final_frame_crc32\": \"%08x\",\n", final_crc);
+    {
+        NesInterpStats ist;
+        nes_interp_get_stats(&ist);
+        uint64_t interp_delta = (ist.instrs_total >= s_benchmark_interp_instrs_start)
+            ? (ist.instrs_total - s_benchmark_interp_instrs_start) : 0;
+        fprintf(f, "  \"interp_instrs\": %llu,\n", (unsigned long long)interp_delta);
+    }
     fprintf(f, "  \"dispatch_miss_count\": %u%s\n",
             g_miss_count_any, s_benchmark_breakdown ? "," : "");
     if (s_benchmark_breakdown) {

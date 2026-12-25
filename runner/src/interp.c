@@ -198,7 +198,12 @@ static int interp_native_handoff_allowed(int is_tail) {
 
 /* ---- Side-effect-free instruction fetch (bank-correct) ---- */
 static inline uint8_t interp_fetch(uint16_t pc) {
-    if (pc >= 0x8000)              return mapper_peek_prg(pc);
+    if (pc >= 0x8000) {
+        const uint8_t *win = g_mmc3_prg_win[(pc >> 13) & 3];
+        if (__builtin_expect(win != NULL, 1))
+            return win[pc & 0x1FFF];
+        return mapper_peek_prg(pc);
+    }
     if (pc >= 0x6000 && mapper_get_type() == 40)
         return mapper_peek_prg(pc);
     if (pc < 0x2000)              return g_ram[pc & 0x07FF];
@@ -280,11 +285,12 @@ static NesInterpExit make_exit(NesInterpExitKind kind, uint16_t entry,
  * entry level). The typed exit is the architectural boundary contract; the
  * public generated-code ABI converts it to handled/not-handled for now.
  */
-static NesInterpExit interp_run_ex(uint16_t entry, int stop_on_stack_lift,
+static NesInterpExit interp_run_ex(uint16_t entry, uint16_t hotspot_pc,
+                                    int hotspot_bank, int stop_on_stack_lift,
                                     NesInterpHandoffMode handoff_mode,
                                     uint32_t max_steps) {
     const uint8_t entry_s = g_cpu.S;
-    const int entry_bank = g_current_bank;
+    const int entry_bank = hotspot_bank;
     if (s_depth >= INTERP_MAX_DEPTH) {
         interp_note_decline(entry, entry, "interpreter depth guard");
         s_last_exit = make_exit(NES_INTERP_EXIT_DECLINED, entry, entry, entry_s);
@@ -641,7 +647,7 @@ static NesInterpExit interp_run_ex(uint16_t entry, int stop_on_stack_lift,
 
 done:
     if (this_run > s_stats.max_instrs_run) s_stats.max_instrs_run = this_run;
-    interp_note_hotspot(entry, entry_bank, this_run);
+    interp_note_hotspot(hotspot_pc, entry_bank, this_run);
     s_active_handoff_mode = previous_handoff_mode;
     s_depth--;
     result.exit_s = g_cpu.S;
@@ -649,8 +655,12 @@ done:
     return result;
 }
 
+static NesInterpExit interp_run_bank(uint16_t entry, uint16_t gen_addr, int bank) {
+    return interp_run_ex(entry, gen_addr, bank, 1, nes_interp_get_native_handoff_mode(), 0);
+}
+
 static NesInterpExit interp_run(uint16_t entry) {
-    return interp_run_ex(entry, 1, nes_interp_get_native_handoff_mode(), 0);
+    return interp_run_ex(entry, entry, g_current_bank, 1, nes_interp_get_native_handoff_mode(), 0);
 }
 
 static int interp_exit_handled(NesInterpExit exit) {
@@ -679,7 +689,7 @@ int nes_interp_step_tail(uint16_t addr, int caller_bank) {
      * whole island here can swallow a frame-driving loop before native code
      * regains control. This is intentional execution, not a dispatch miss. */
     NesInterpExit exit =
-        interp_run_ex(addr, 0, NES_INTERP_HANDOFF_ISLAND, 1);
+        interp_run_ex(addr, addr, g_current_bank, 0, NES_INTERP_HANDOFF_ISLAND, 1);
     if (s_step_trace && trace_id < 128) {
         fprintf(stderr,
                 "[InterpStep] #%u exit kind=%d next=$%04X bank=%d window=$%04X S=$%02X\n",
@@ -733,7 +743,7 @@ int nes_interp_dispatch_bank(uint16_t cpu_addr, uint16_t gen_addr, int bank) {
             nes_dispatch_miss_interp_declined(addr, "non-code dispatch target");
             return 0;
         }
-        if (interp_exit_handled(interp_run(addr))) return 1;   /* handled by fallback */
+        if (interp_exit_handled(interp_run_bank(addr, gen_addr, bank))) return 1;   /* handled by fallback */
         s_stats.policy_traps++;
         nes_dispatch_miss_interp_declined(addr, s_last_decline_reason);
         return 0;
@@ -761,11 +771,11 @@ int nes_interp_force_bank(uint16_t cpu_addr, uint16_t gen_addr, int bank) {
     if (s_probe_armed && cpu_addr == s_probe_addr) {
         s_probe_armed = 0;
         return interp_exit_handled(
-            interp_run_ex(cpu_addr, 1, NES_INTERP_HANDOFF_ISLAND, 0));
+            interp_run_ex(cpu_addr, gen_addr, bank, 1, NES_INTERP_HANDOFF_ISLAND, 0));
     }
 
     if (interp_exit_handled(
-            interp_run_ex(cpu_addr, 1, NES_INTERP_HANDOFF_ISLAND, 0)))
+            interp_run_ex(cpu_addr, gen_addr, bank, 1, NES_INTERP_HANDOFF_ISLAND, 0)))
         return 1;
 
     char reason[160];
@@ -799,7 +809,7 @@ int nes_interp_interrupt(uint16_t addr) {
      * generated functions. Keep dispatch_misses.log reserved for discovery
      * defects while still executing the handler against live memory. */
     if (interp_exit_handled(
-            interp_run_ex(addr, 1, NES_INTERP_HANDOFF_ISLAND, 0)))
+            interp_run_ex(addr, addr, g_current_bank, 1, NES_INTERP_HANDOFF_ISLAND, 0)))
         return 1;
 
     fprintf(stderr, "[Interp] RAM/SRAM interrupt vector $%04X could not be interpreted\n", addr);
@@ -817,7 +827,7 @@ int nes_interp_resume(uint16_t addr) {
         ? NES_INTERP_HANDOFF_LEGACY : NES_INTERP_HANDOFF_SAFE;
     uint16_t pc = addr;
     for (;;) {
-        NesInterpExit exit = interp_run_ex(pc, 0, mode, 0);
+        NesInterpExit exit = interp_run_ex(pc, pc, g_current_bank, 0, mode, 0);
         if (exit.kind != NES_INTERP_EXIT_NATIVE_ESCAPE)
             return interp_exit_handled(exit);
 
