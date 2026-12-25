@@ -574,6 +574,10 @@ extern uint64_t g_frame_boundary_cyc;
 /* Save the current native framebuffer as a PNG */
 void runner_screenshot(const char *path);
 
+/* Show a brief desktop OSD toast in the top-left corner (same style as
+ * savestate status toasts). No-op on Android and headless runs. */
+void runner_osd_toast(const char *msg, uint32_t duration_ms);
+
 /* Current switchable PRG bank (set by mapper_write) */
 extern int g_current_bank;
 

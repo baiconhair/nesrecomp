@@ -1331,6 +1331,11 @@ void runner_screenshot(const char *path) {
     runner_save_argb_png(path, s_framebuf, g_render_width, 240);
 }
 
+void runner_osd_toast(const char *msg, uint32_t duration_ms) {
+    if (headless_run_active() || s_undo_hold_active) return;
+    osd_toast_show(msg, duration_ms);
+}
+
 uint32_t *runner_get_framebuffer(void) {
     return s_framebuf;
 }
