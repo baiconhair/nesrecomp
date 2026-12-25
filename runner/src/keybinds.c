@@ -667,10 +667,154 @@ static void append_hotkeys_section(const char *path) {
     printf("[Keybinds] Added [hotkeys] section to %s\n", path);
 }
 
+/* Insert any registered hotkey keys missing from an existing [hotkeys] section,
+ * preserving all user edits, ordering, comments, and line endings. Writes
+ * atomically via a temporary file so I/O failures cannot corrupt keybinds.ini. */
+static void append_missing_hotkey_keys(const char *path, const uint8_t *seen, int count) {
+    if (!path || !path[0] || !seen || count <= 0) return;
+    int missing = 0;
+    for (int i = 0; i < count; i++) {
+        if (!seen[i] && s_hotkey_defs[i].key && s_hotkey_defs[i].key[0]) missing++;
+    }
+    if (!missing) return;
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return; }
+    long sz = ftell(f);
+    if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return; }
+    char *buf = (char *)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return; }
+    size_t nread = fread(buf, 1, (size_t)sz, f);
+    int read_err = ferror(f);
+    fclose(f);
+    if (read_err || nread != (size_t)sz) {
+        fprintf(stderr, "[Keybinds] Warning: failed reading %s; skipping [hotkeys] update\n", path);
+        free(buf);
+        return;
+    }
+    buf[nread] = '\0';
+
+    /* Detect dominant CRLF vs LF style. */
+    const char *eol = "\n";
+    for (size_t i = 0; i + 1 < nread; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n') { eol = "\r\n"; break; }
+    }
+
+    /* Find the end of the [hotkeys] section (just before next '[section]' or EOF). */
+    size_t insert_pos = nread;
+    int in_hotkeys = 0;
+    size_t pos = 0;
+    while (pos < nread) {
+        size_t line_start = pos;
+        while (pos < nread && buf[pos] != '\n') pos++;
+        size_t line_end = pos;
+        if (pos < nread) pos++;
+
+        size_t t = line_start;
+        while (t < line_end && (buf[t] == ' ' || buf[t] == '\t')) t++;
+        if (t < line_end && buf[t] == '[') {
+            if (in_hotkeys) {
+                insert_pos = line_start;
+                break;
+            }
+            size_t e = t + 1;
+            while (e < line_end && buf[e] != ']') e++;
+            if (e < line_end) {
+                size_t len = e - (t + 1);
+                char sec[64];
+                if (len > 0 && len < sizeof(sec)) {
+                    memcpy(sec, buf + t + 1, len);
+                    sec[len] = '\0';
+                    trim(sec);
+                    if (streq_ci(sec, "hotkeys")) in_hotkeys = 1;
+                }
+            }
+        }
+    }
+    if (!in_hotkeys) {
+        free(buf);
+        return;
+    }
+
+    /* Trim backwards over trailing blank or whitespace-only lines so newly
+     * appended keys sit immediately after the last entry in [hotkeys]. */
+    size_t trim_pos = insert_pos;
+    while (trim_pos > 0) {
+        size_t ls = trim_pos;
+        while (ls > 0 && buf[ls - 1] != '\n') ls--;
+        size_t k = ls;
+        while (k < trim_pos && (buf[k] == ' ' || buf[k] == '\t' || buf[k] == '\r')) k++;
+        if (k == trim_pos) {
+            if (ls > 0) { trim_pos = ls - 1; continue; }
+            trim_pos = 0;
+            break;
+        }
+        break;
+    }
+    /* Keep the newline separating the last non-blank line from new entries. */
+    if (trim_pos < insert_pos && buf[trim_pos] == '\r') trim_pos++;
+    if (trim_pos < insert_pos && buf[trim_pos] == '\n') trim_pos++;
+
+    char tmp_path[1100];
+    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_path)) {
+        free(buf);
+        return;
+    }
+
+    FILE *out = fopen(tmp_path, "wb");
+    if (!out) {
+        fprintf(stderr, "[Keybinds] Warning: cannot create temp file for %s\n", path);
+        free(buf);
+        return;
+    }
+    int ok = 1;
+    if (trim_pos > 0 && fwrite(buf, 1, trim_pos, out) != trim_pos) ok = 0;
+    if (ok && trim_pos > 0 && buf[trim_pos - 1] != '\n') {
+        if (fputs(eol, out) == EOF) ok = 0;
+    }
+    for (int i = 0; ok && i < count; i++) {
+        if (seen[i] || !s_hotkey_defs[i].key || !s_hotkey_defs[i].key[0]) continue;
+        char val[96];
+        if (s_hotkey_defs[i].comment && s_hotkey_defs[i].comment[0]) {
+            if (fprintf(out, "# %s%s", s_hotkey_defs[i].comment, eol) < 0) { ok = 0; break; }
+        }
+        format_hotkey_binding(s_hotkey_defs[i].default_sc, s_hotkey_defs[i].default_mods,
+                              val, sizeof(val));
+        if (fprintf(out, "%s = %s%s", s_hotkey_defs[i].key, val, eol) < 0) { ok = 0; break; }
+    }
+    if (ok && insert_pos < nread) {
+        if (fputs(eol, out) == EOF) ok = 0;
+        if (ok && fwrite(buf + insert_pos, 1, nread - insert_pos, out) != (nread - insert_pos)) ok = 0;
+    }
+    if (ferror(out)) ok = 0;
+    if (fclose(out) != 0) ok = 0;
+    free(buf);
+
+    if (!ok) {
+        remove(tmp_path);
+        fprintf(stderr, "[Keybinds] Warning: failed updating [hotkeys] in %s\n", path);
+        return;
+    }
+#ifdef _WIN32
+    remove(path);
+#endif
+    if (rename(tmp_path, path) != 0) {
+        remove(tmp_path);
+        fprintf(stderr, "[Keybinds] Warning: failed replacing %s\n", path);
+        return;
+    }
+    printf("[Keybinds] Added %d missing key(s) to [hotkeys] in %s\n", missing, path);
+}
+
 void keybinds_register_hotkeys(const NesGameHotkeyDef *defs, int count) {
     s_hotkey_count = 0;
     if (!defs || count <= 0) return;
     if (count > NES_MAX_GAME_HOTKEYS) count = NES_MAX_GAME_HOTKEYS;
+
+    uint8_t seen[NES_MAX_GAME_HOTKEYS];
+    memset(seen, 0, sizeof(seen));
 
     for (int i = 0; i < count; i++) {
         s_hotkey_defs[i] = defs[i];
@@ -691,7 +835,9 @@ void keybinds_register_hotkeys(const NesGameHotkeyDef *defs, int count) {
                 if (line[0] == '[') {
                     char *end = strchr(line, ']');
                     if (end) *end = '\0';
-                    in_hotkeys = streq_ci(line + 1, "hotkeys");
+                    char *sec = line + 1;
+                    if (sec[0]) trim(sec);
+                    in_hotkeys = streq_ci(sec, "hotkeys");
                     if (in_hotkeys) found_section = 1;
                     continue;
                 }
@@ -704,6 +850,7 @@ void keybinds_register_hotkeys(const NesGameHotkeyDef *defs, int count) {
 
                 for (int i = 0; i < s_hotkey_count; i++) {
                     if (!s_hotkey_defs[i].key || !streq_ci(key, s_hotkey_defs[i].key)) continue;
+                    seen[i] = 1;
                     NesHotkeyBinding parsed = { SDL_SCANCODE_UNKNOWN, NES_HK_MOD_NONE };
                     if (!parse_hotkey_binding(val, &parsed)) {
                         fprintf(stderr, "[Keybinds] Warning: invalid hotkey '%s' for '%s'; keeping default\n",
@@ -723,6 +870,8 @@ void keybinds_register_hotkeys(const NesGameHotkeyDef *defs, int count) {
 
         if (!found_section) {
             append_hotkeys_section(s_ini_path);
+        } else {
+            append_missing_hotkey_keys(s_ini_path, seen, s_hotkey_count);
         }
     }
 
