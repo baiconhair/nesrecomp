@@ -66,8 +66,8 @@ typedef struct {
     bool     sweep_mute;
 
     uint16_t timer;       /* 11-bit period register */
-    float    timer_acc;   /* fractional CPU-cycle accumulator */
-    float    timer_period;
+    int32_t  timer_acc;   /* exact integer CPU-cycle accumulator */
+    int32_t  timer_period;
     uint8_t  seq;         /* duty sequencer pos 0-7 */
 
     uint8_t  env_div;
@@ -86,8 +86,8 @@ typedef struct {
     bool     linear_reload;
 
     uint16_t timer;       /* 11-bit */
-    float    timer_acc;
-    float    timer_period;
+    int32_t  timer_acc;
+    int32_t  timer_period;
     uint8_t  seq;         /* 0-31 */
 
     uint8_t  length;
@@ -100,8 +100,8 @@ typedef struct {
     uint8_t  vol;
     bool     mode;
     uint8_t  period_idx;
-    float    timer_acc;
-    float    timer_period;
+    int32_t  timer_acc;
+    int32_t  timer_period;
     uint16_t lfsr;        /* 15-bit, initialised to 1 */
 
     uint8_t  env_div;
@@ -133,8 +133,8 @@ typedef struct {
     uint8_t  bits_left;    /* bits remaining in cycle */
     bool     silence;
     uint8_t  output;       /* 7-bit DAC level, 0-127  */
-    float    timer_acc;    /* fractional CPU-cycle accumulator */
-    float    timer_period;
+    int32_t  timer_acc;    /* exact integer CPU-cycle accumulator */
+    int32_t  timer_period;
     bool     enabled;      /* $4015 bit 4             */
 } DMC;
 
@@ -157,7 +157,11 @@ static bool s_fc_irq_flag; /* frame-counter interrupt flag ($4015 bit 6); set
 static int  s_fc_cycle_acc; /* CPU-cycle accumulator for the cycle-driven frame
                              * sequencer (apu_clock_cycles); NMI-independent. */
 static int  s_fc_next_event;
+static int32_t s_apu_pending = 0;
+static int32_t s_apu_next_cpu_event = 0;
 static void update_fc_next_event(void);
+static void apu_recompute_next_cpu_event(void);
+static void apu_flush(void);
 
 /* Precomputed IEEE-754 APU mixer LUTs */
 static float s_pulse_lut[31];
@@ -235,6 +239,8 @@ static float s_hpf_x1_r = 0.0f, s_hpf_y1_r = 0.0f, s_hpf_y2_r = 0.0f, s_lpf_y_r 
 
 static bool s_output_active = false;
 void apu_set_output_active(bool active) {
+    if (active == s_output_active) return;
+    apu_flush();
     if (active && !s_output_active) {
         s_out_acc = 0.0f;
         s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f;
@@ -244,11 +250,14 @@ void apu_set_output_active(bool active) {
         s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = s_lpf_y_r = 0.0f;
     }
     s_output_active = active;
+    apu_recompute_next_cpu_event();
 }
 
 static bool s_fast_apu = false;
 static int  s_fast_cycles = 0;
 void apu_set_fast_mode(bool fast) {
+    if (fast == s_fast_apu) return;
+    apu_flush();
     s_fast_apu = fast;
 }
 bool apu_get_fast_mode(void) {
@@ -268,20 +277,20 @@ static inline void update_pulse_sweep_mute(Pulse *p) {
 }
 
 static void refresh_pulse_period(Pulse *p) {
-    p->timer_period = (float)((p->timer + 1) * 2);
+    p->timer_period = (int32_t)((p->timer + 1) * 2);
     update_pulse_sweep_mute(p);
 }
 
 static void refresh_triangle_period(void) {
-    s_tri.timer_period = (float)(s_tri.timer + 1);
+    s_tri.timer_period = (int32_t)(s_tri.timer + 1);
 }
 
 static void refresh_noise_period(void) {
-    s_noise.timer_period = (float)NOISE_PERIOD[s_noise.period_idx];
+    s_noise.timer_period = (int32_t)NOISE_PERIOD[s_noise.period_idx];
 }
 
 static void refresh_dmc_period(void) {
-    s_dmc.timer_period = (float)DMC_RATE[s_dmc.rate_idx];
+    s_dmc.timer_period = (int32_t)DMC_RATE[s_dmc.rate_idx];
 }
 
 static void refresh_timer_periods(void) {
@@ -477,19 +486,19 @@ static float mix_stereo_sample_f(ApuChannelLevels *lv, float *out_l, float *out_
 
     float pulse = s_pulse_lut[l_p1 + l_p2];
     float tnd   = s_tnd_lut[l_tri][l_nse][l_dmc];
-    float ch[5] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, c4 = 0.0f;
 
     if (l_p1 + l_p2 > 0) {
         if (l_p2 == 0) {
-            ch[0] = pulse;
+            c0 = pulse;
         } else if (l_p1 == 0) {
-            ch[1] = pulse;
+            c1 = pulse;
         } else {
             float w1 = s_pulse_lut[l_p1];
             float w2 = s_pulse_lut[l_p2];
             float inv = pulse / (w1 + w2);
-            ch[0] = w1 * inv;
-            ch[1] = w2 * inv;
+            c0 = w1 * inv;
+            c1 = w2 * inv;
         }
     }
 
@@ -500,17 +509,16 @@ static float mix_stereo_sample_f(ApuChannelLevels *lv, float *out_l, float *out_
         float wsum = wt + wn + wd;
         if (wsum > 0.0f) {
             float inv = tnd / wsum;
-            ch[2] = wt * inv;
-            ch[3] = wn * inv;
-            ch[4] = wd * inv;
+            c2 = wt * inv;
+            c3 = wn * inv;
+            c4 = wd * inv;
         }
     }
 
-    float l = 0.0f, r = 0.0f;
-    for (int k = 0; k < 5; k++) {
-        l += ch[k] * s_pan_gain_l[k];
-        r += ch[k] * s_pan_gain_r[k];
-    }
+    float l = c0 * s_pan_gain_l[0] + c1 * s_pan_gain_l[1] + c2 * s_pan_gain_l[2]
+            + c3 * s_pan_gain_l[3] + c4 * s_pan_gain_l[4];
+    float r = c0 * s_pan_gain_r[0] + c1 * s_pan_gain_r[1] + c2 * s_pan_gain_r[2]
+            + c3 * s_pan_gain_r[3] + c4 * s_pan_gain_r[4];
     *out_l = l * 32767.0f;
     *out_r = r * 32767.0f;
     return (pulse + tnd) * 32767.0f;
@@ -557,9 +565,12 @@ void apu_init(void) {
     s_hpf_x1 = s_hpf_y1 = s_hpf_y2 = s_lpf_y = 0.0f;
     s_hpf_x1_l = s_hpf_y1_l = s_hpf_y2_l = s_lpf_y_l = 0.0f;
     s_hpf_x1_r = s_hpf_y1_r = s_hpf_y2_r = s_lpf_y_r = 0.0f;
+    s_apu_pending = 0;
+    s_fast_cycles = 0;
     apu_reset_channel_pans();
     s_apu_starve_events = 0; s_apu_starve_samples = 0;
     s_output_active = false;
+    apu_recompute_next_cpu_event();
 
     /* Arm the (default-OFF) verified-enhancement audio shadow. */
     apu_shadow_init();
@@ -569,7 +580,10 @@ void apu_set_channel_pan(int ch, float pan) {
     if (ch < 0 || ch >= 5) return;
     if (pan < -1.0f) pan = -1.0f;
     if (pan >  1.0f) pan =  1.0f;
-    if (fabsf(pan) < 1e-5f) {
+    if (fabsf(pan) < 1e-5f) pan = 0.0f;
+    if (pan == s_pan[ch]) return;
+    apu_flush();
+    if (pan == 0.0f) {
         s_pan[ch]        = 0.0f;
         s_pan_gain_l[ch] = 1.0f;
         s_pan_gain_r[ch] = 1.0f;
@@ -590,6 +604,7 @@ void apu_set_channel_pan(int ch, float pan) {
 }
 
 void apu_reset_channel_pans(void) {
+    if (s_pan_active) apu_flush();
     for (int i = 0; i < 5; i++) {
         s_pan[i]        = 0.0f;
         s_pan_gain_l[i] = 1.0f;
@@ -599,6 +614,7 @@ void apu_reset_channel_pans(void) {
 }
 
 void apu_write(uint16_t addr, uint8_t val) {
+    apu_flush();
     Pulse *p = (addr < 0x4004) ? &s_p1 : &s_p2;
 
     switch (addr) {
@@ -720,9 +736,11 @@ void apu_write(uint16_t addr, uint8_t val) {
     default:
         break;
     }
+    apu_recompute_next_cpu_event();
 }
 
 uint8_t apu_read_status(void) {
+    apu_flush();
     uint8_t s = 0;
     if (s_p1.length    > 0) s |= 0x01;
     if (s_p2.length    > 0) s |= 0x02;
@@ -735,6 +753,7 @@ uint8_t apu_read_status(void) {
      * DMC flag (bit 7).  The DMC flag is cleared only by a $4015 write or by
      * disabling DMC IRQ via $4010. */
     s_fc_irq_flag = false;
+    apu_recompute_next_cpu_event();
     return s;
 }
 
@@ -750,7 +769,7 @@ uint8_t apu_read_status(void) {
  * (ring + integration state declared above apu_init.) */
 
 static uint64_t s_apu_samples_pushed = 0;
-uint64_t apu_get_samples_pushed(void) { return s_apu_samples_pushed; }
+uint64_t apu_get_samples_pushed(void) { apu_flush(); return s_apu_samples_pushed; }
 
 static void ring_push_stereo(int16_t s_m, int16_t s_l, int16_t s_r) {
     s_apu_samples_pushed++;
@@ -776,28 +795,74 @@ static inline float apply_nes_filter_clamp(float x, float *x1, float *y1, float 
     return olp;
 }
 
-/* Advance all five channel timers by `dc` CPU cycles (the same stepping the old
- * apu_generate oversample loop used, now driven per CPU cycle). */
-static void apu_step_channels(float dc) {
-    s_p1.timer_acc += dc;
-    { float period = s_p1.timer_period;
-      while (s_p1.timer_acc >= period) { s_p1.timer_acc -= period; s_p1.seq = (s_p1.seq + 1) & 7; } }
-    s_p2.timer_acc += dc;
-    { float period = s_p2.timer_period;
-      while (s_p2.timer_acc >= period) { s_p2.timer_acc -= period; s_p2.seq = (s_p2.seq + 1) & 7; } }
-    s_tri.timer_acc += dc;
-    { float period = s_tri.timer_period;
-      while (s_tri.timer_acc >= period) {
-          s_tri.timer_acc -= period;
-          if (s_tri.length > 0 && s_tri.linear > 0)
-              s_tri.seq = (s_tri.seq + 1) & 31;
-      } }
-    s_noise.timer_acc += dc;
-    { float period = s_noise.timer_period;
-      while (s_noise.timer_acc >= period) { s_noise.timer_acc -= period; clock_noise(); } }
-    s_dmc.timer_acc += dc;
-    { float period = s_dmc.timer_period;
-      while (s_dmc.timer_acc >= period) { s_dmc.timer_acc -= period; dmc_clock(); } }
+/* Advance all five channel timers by `dc` exact integer CPU cycles.
+ * Pulse1/Pulse2/Triangle advance in O(1); Noise advances its LFSR only on
+ * actual timer reloads; idle DMC advances in O(1). Bit-exact with the
+ * 1-cycle-at-a-time loop as long as no frame-sequencer event occurs inside dc. */
+static inline void apu_step_channels_int(int32_t dc) {
+    {
+        int32_t acc = s_p1.timer_acc + dc;
+        int32_t per = s_p1.timer_period;
+        if (acc >= per) {
+            int32_t steps = (acc < per + per) ? 1 : (acc / per);
+            acc -= steps * per;
+            s_p1.seq = (uint8_t)((s_p1.seq + steps) & 7);
+        }
+        s_p1.timer_acc = acc;
+    }
+    {
+        int32_t acc = s_p2.timer_acc + dc;
+        int32_t per = s_p2.timer_period;
+        if (acc >= per) {
+            int32_t steps = (acc < per + per) ? 1 : (acc / per);
+            acc -= steps * per;
+            s_p2.seq = (uint8_t)((s_p2.seq + steps) & 7);
+        }
+        s_p2.timer_acc = acc;
+    }
+    {
+        int32_t acc = s_tri.timer_acc + dc;
+        int32_t per = s_tri.timer_period;
+        if (acc >= per) {
+            int32_t steps = (acc < per + per) ? 1 : (acc / per);
+            acc -= steps * per;
+            if (s_tri.length > 0 && s_tri.linear > 0)
+                s_tri.seq = (uint8_t)((s_tri.seq + steps) & 31);
+        }
+        s_tri.timer_acc = acc;
+    }
+    {
+        int32_t acc = s_noise.timer_acc + dc;
+        int32_t per = s_noise.timer_period;
+        if (acc >= per) {
+            int32_t steps = (acc < per + per) ? 1 : (acc / per);
+            acc -= steps * per;
+            uint16_t lfsr = s_noise.lfsr;
+            unsigned tap = s_noise.mode ? 6u : 1u;
+            while (steps-- > 0) {
+                uint16_t fb = (uint16_t)((lfsr ^ (lfsr >> tap)) & 1u);
+                lfsr = (uint16_t)((lfsr >> 1) | (fb << 14));
+            }
+            s_noise.lfsr = lfsr;
+        }
+        s_noise.timer_acc = acc;
+    }
+    {
+        int32_t acc = s_dmc.timer_acc + dc;
+        int32_t per = s_dmc.timer_period;
+        if (acc >= per) {
+            int32_t steps = (acc < per + per) ? 1 : (acc / per);
+            acc -= steps * per;
+            if (s_dmc.buf_empty && s_dmc.bytes_left == 0 && s_dmc.silence) {
+                if (steps >= 8) s_dmc.shift = 0;
+                else            s_dmc.shift >>= steps;
+                s_dmc.bits_left = (uint8_t)((s_dmc.bits_left - steps) & 7);
+            } else {
+                while (steps-- > 0) dmc_clock();
+            }
+        }
+        s_dmc.timer_acc = acc;
+    }
 }
 
 /* Cycle-accurate frame sequencer: fire quarter/half-frame clocks + the frame IRQ
@@ -853,39 +918,170 @@ static inline void advance_frame_seq(void) {
     }
 }
 
-void apu_clock_cycles(int cpu_cycles) {
+static void apu_recompute_next_cpu_event(void) {
     if (!s_timer_periods_ready) {
         refresh_timer_periods();
         s_timer_periods_ready = 1;
     }
     if (s_shadow_cached < 0) s_shadow_cached = apu_shadow_enabled();
     if (s_t0_cached < 0)     s_t0_cached = recomp_audio_debug_enabled() ? 1 : 0;
-    if (!s_output_active && !s_shadow_cached && !s_t0_cached) {
-        for (int c = 0; c < cpu_cycles; c++) {
-            advance_frame_seq();
-            apu_step_channels(1.0f);
-        }
-        return;
+
+    int32_t next = 1000000;
+
+    /* Frame-counter IRQ: fires at cycle 29829 in 4-step mode when not inhibited. */
+    if (!s_fc_mode && !s_fc_irq_inh && !s_fc_irq_flag) {
+        int32_t to_fc_irq = (s_fc_cycle_acc < 29829)
+            ? (29829 - s_fc_cycle_acc)
+            : (29830 - s_fc_cycle_acc + 29829);
+        if (to_fc_irq < next) next = to_fc_irq;
     }
-    if (s_fast_apu && !s_shadow_cached && !s_t0_cached) {
-        for (int c = 0; c < cpu_cycles; c++) {
-            advance_frame_seq();
+
+    /* DMC DMA stall (+4 cyc) & DMC IRQ: can only happen on dmc_refill() when bytes_left > 0. */
+    if (s_dmc.bytes_left > 0) {
+        int32_t c1 = s_dmc.timer_period - s_dmc.timer_acc;
+        if (c1 < 1) c1 = 1;
+        int32_t to_dmc = s_dmc.buf_empty
+            ? c1
+            : (c1 + (int32_t)s_dmc.bits_left * s_dmc.timer_period);
+        if (to_dmc < next) next = to_dmc;
+    }
+
+    if (next < 1) next = 1;
+    s_apu_next_cpu_event = next;
+}
+
+static void apu_emit_integrated_sample(void) {
+    s_out_acc -= CYC_PER_SAMPLE;
+    float avg = (s_mix_n > 0) ? s_mix_acc / (float)s_mix_n : 0.0f;
+    if (avg >  32767.0f) avg =  32767.0f;
+    if (avg < -32767.0f) avg = -32767.0f;
+
+    /* Authentic NES hardware RC filter chain: 90 Hz HPF -> 440 Hz HPF -> 14 kHz LPF */
+    float y2 = apply_nes_filter_clamp(avg, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2, &s_lpf_y);
+    int16_t canon = (int16_t)y2;
+
+    int16_t out_l = canon, out_r = canon;
+    if (!s_pan_active) {
+        s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
+        s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
+        s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
+        s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
+    } else {
+        float avg_l = (s_mix_n > 0) ? s_mix_acc_l / (float)s_mix_n : 0.0f;
+        float avg_r = (s_mix_n > 0) ? s_mix_acc_r / (float)s_mix_n : 0.0f;
+        if (avg_l >  32767.0f) avg_l =  32767.0f;
+        if (avg_l < -32767.0f) avg_l = -32767.0f;
+        if (avg_r >  32767.0f) avg_r =  32767.0f;
+        if (avg_r < -32767.0f) avg_r = -32767.0f;
+        out_l = (int16_t)apply_nes_filter_clamp(avg_l, &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l, &s_lpf_y_l);
+        out_r = (int16_t)apply_nes_filter_clamp(avg_r, &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r, &s_lpf_y_r);
+    }
+
+    if (s_t0_cached) {
+        float inv = (s_mix_n > 0) ? 1.0f / (float)s_mix_n : 0.0f;
+        int h = s_ring_head;
+        s_t0_ring[0][h] = (int16_t)(s_t0_acc[0] * inv * 2184.0f);
+        s_t0_ring[1][h] = (int16_t)(s_t0_acc[1] * inv * 2184.0f);
+        s_t0_ring[2][h] = (int16_t)(s_t0_acc[2] * inv * 2184.0f);
+        s_t0_ring[3][h] = (int16_t)(s_t0_acc[3] * inv * 2184.0f);
+        s_t0_ring[4][h] = (int16_t)(s_t0_acc[4] * inv * 258.0f);
+        memset(s_t0_acc, 0, sizeof(s_t0_acc));
+    }
+    if (s_shadow_cached) {
+        int16_t sh = apu_shadow_sample(canon, &s_lv_last);
+        int32_t diff = (int32_t)sh - (int32_t)canon;
+        int32_t sl = (int32_t)out_l + diff;
+        int32_t sr = (int32_t)out_r + diff;
+        if (sl >  32767) sl =  32767;
+        if (sl < -32767) sl = -32767;
+        if (sr >  32767) sr =  32767;
+        if (sr < -32767) sr = -32767;
+        ring_push_stereo(sh, (int16_t)sl, (int16_t)sr);
+    } else {
+        ring_push_stereo(canon, out_l, out_r);
+    }
+    s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f;
+    s_mix_n = 0;
+}
+
+/* Silent/headless path: jump directly between Frame Sequencer milestones in O(1),
+ * preserving exact ordering (fire_frame_seq_event BEFORE the milestone cycle's channel tick). */
+static void apu_advance_silent(int32_t rem) {
+    while (rem > 0) {
+        int32_t to_fc = s_fc_next_event - s_fc_cycle_acc;
+        if (to_fc <= 0) {
+            update_fc_next_event();
+            to_fc = s_fc_next_event - s_fc_cycle_acc;
         }
-        s_fast_cycles += cpu_cycles;
-        s_out_acc += (float)cpu_cycles;
+        if (rem < to_fc) {
+            s_fc_cycle_acc += rem;
+            apu_step_channels_int(rem);
+            break;
+        }
+        if (to_fc > 1) {
+            apu_step_channels_int(to_fc - 1);
+        }
+        s_fc_cycle_acc = s_fc_next_event;
+        fire_frame_seq_event();
+        apu_step_channels_int(1);
+        rem -= to_fc;
+    }
+}
+
+/* Fast-APU path: jump frame sequencer in O(1) chunks and sample at 44.1 kHz rate.
+ * Only flushes leftover s_fast_cycles at the end of a lazy flush batch (register I/O,
+ * frame boundary, or savestate), not on every 6502 instruction. */
+static void apu_advance_fast(int32_t rem) {
+    while (rem > 0) {
+        int32_t to_fc = s_fc_next_event - s_fc_cycle_acc;
+        if (to_fc <= 0) {
+            update_fc_next_event();
+            to_fc = s_fc_next_event - s_fc_cycle_acc;
+        }
+        int32_t chunk = (rem < to_fc) ? rem : to_fc;
+        bool hit_fc = (chunk == to_fc);
+        if (hit_fc) {
+            if (chunk > 1) {
+                s_fast_cycles += chunk - 1;
+                s_out_acc += (float)(chunk - 1);
+                while (s_out_acc >= CYC_PER_SAMPLE) {
+                    s_out_acc -= CYC_PER_SAMPLE;
+                    if (s_fast_cycles > 0) { apu_step_channels_int(s_fast_cycles); s_fast_cycles = 0; }
+                    if (!s_pan_active) {
+                        float sample = mix_sample_f(NULL);
+                        float y2 = apply_nes_filter_clamp(sample, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2, &s_lpf_y);
+                        s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1; s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
+                        s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2; s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
+                        int16_t m = (int16_t)y2;
+                        ring_push_stereo(m, m, m);
+                    } else {
+                        float sl = 0.0f, sr = 0.0f;
+                        float sample = mix_stereo_sample_f(NULL, &sl, &sr);
+                        float ym = apply_nes_filter_clamp(sample, &s_hpf_x1,   &s_hpf_y1,   &s_hpf_y2,   &s_lpf_y);
+                        float yl = apply_nes_filter_clamp(sl,     &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l, &s_lpf_y_l);
+                        float yr = apply_nes_filter_clamp(sr,     &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r, &s_lpf_y_r);
+                        ring_push_stereo((int16_t)ym, (int16_t)yl, (int16_t)yr);
+                    }
+                }
+                if (s_fast_cycles > 0) { apu_step_channels_int(s_fast_cycles); s_fast_cycles = 0; }
+            }
+            s_fc_cycle_acc = s_fc_next_event;
+            fire_frame_seq_event();
+            s_fast_cycles += 1;
+            s_out_acc += 1.0f;
+        } else {
+            s_fc_cycle_acc += chunk;
+            s_fast_cycles += chunk;
+            s_out_acc += (float)chunk;
+        }
         while (s_out_acc >= CYC_PER_SAMPLE) {
             s_out_acc -= CYC_PER_SAMPLE;
-            if (s_fast_cycles > 0) {
-                apu_step_channels((float)s_fast_cycles);
-                s_fast_cycles = 0;
-            }
+            if (s_fast_cycles > 0) { apu_step_channels_int(s_fast_cycles); s_fast_cycles = 0; }
             if (!s_pan_active) {
                 float sample = mix_sample_f(NULL);
                 float y2 = apply_nes_filter_clamp(sample, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2, &s_lpf_y);
-                s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
-                s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
-                s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
-                s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
+                s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1; s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
+                s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2; s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
                 int16_t m = (int16_t)y2;
                 ring_push_stereo(m, m, m);
             } else {
@@ -897,16 +1093,118 @@ void apu_clock_cycles(int cpu_cycles) {
                 ring_push_stereo((int16_t)ym, (int16_t)yl, (int16_t)yr);
             }
         }
-        if (s_fast_cycles > 0) {
-            apu_step_channels((float)s_fast_cycles);
-            s_fast_cycles = 0;
-        }
-        return;
+        rem -= chunk;
     }
-    for (int c = 0; c < cpu_cycles; c++) {
+    if (s_fast_cycles > 0) {
+        apu_step_channels_int(s_fast_cycles);
+        s_fast_cycles = 0;
+    }
+}
+
+/* Full-accuracy active audio path: exact 1.79 MHz hardware oversampling using
+ * event-driven run-length integration. Between active channel ticks, frame-seq
+ * milestones, and sample boundaries, all 5 DAC levels are constant, so one mixer
+ * call integrates the entire constant run `step` cycles at once. */
+static void apu_advance_active(int32_t rem) {
+    while (rem > 0) {
+        int32_t to_fc = s_fc_next_event - s_fc_cycle_acc;
+        if (to_fc <= 0) {
+            update_fc_next_event();
+            to_fc = s_fc_next_event - s_fc_cycle_acc;
+        }
+
+        /* On the exact milestone cycle, fire_frame_seq_event() runs BEFORE
+         * apu_step_channels_int(1) and mixing — step 1 cycle cleanly. */
+        if (to_fc == 1) {
+            s_fc_cycle_acc = s_fc_next_event;
+            fire_frame_seq_event();
+            apu_step_channels_int(1);
+            if (!s_pan_active) {
+                float m = mix_sample_f(NULL);
+                s_mix_acc += m; s_mix_acc_l += m; s_mix_acc_r += m;
+            } else {
+                float sl = 0.0f, sr = 0.0f;
+                s_mix_acc += mix_stereo_sample_f(NULL, &sl, &sr);
+                s_mix_acc_l += sl; s_mix_acc_r += sr;
+            }
+            s_mix_n++;
+            s_out_acc += 1.0f;
+            if (s_out_acc >= CYC_PER_SAMPLE) apu_emit_integrated_sample();
+            rem--;
+            continue;
+        }
+
+        /* Maximum cycles before the next frame-seq event. */
+        int32_t step = (rem < to_fc - 1) ? rem : (to_fc - 1);
+
+        /* Maximum cycles until the next output sample emits (inclusive). */
+        float need = CYC_PER_SAMPLE - s_out_acc;
+        int32_t to_sample = (need <= 1.0f) ? 1 : (int32_t)need;
+        if (to_sample > 1 && s_out_acc + (float)to_sample < CYC_PER_SAMPLE) to_sample++;
+        if (to_sample < step) step = to_sample;
+
+        /* Minimum cycles until ANY audible channel's output can change.
+         * Since apu_step_channels_int runs BEFORE mix on each cycle, a channel
+         * with remaining == 1 changes on THIS cycle (force step = 1); otherwise
+         * it stays constant for (remaining - 1) cycles. */
+        int32_t max_const = step;
+        if (s_p1.enabled && s_p1.length > 0 && !s_p1.sweep_mute &&
+            (s_p1.const_vol ? s_p1.vol : s_p1.env_vol) > 0) {
+            int32_t d = s_p1.timer_period - s_p1.timer_acc;
+            if (d <= 1) max_const = 1;
+            else if (d - 1 < max_const) max_const = d - 1;
+        }
+        if (max_const > 1 && s_p2.enabled && s_p2.length > 0 && !s_p2.sweep_mute &&
+            (s_p2.const_vol ? s_p2.vol : s_p2.env_vol) > 0) {
+            int32_t d = s_p2.timer_period - s_p2.timer_acc;
+            if (d <= 1) max_const = 1;
+            else if (d - 1 < max_const) max_const = d - 1;
+        }
+        if (max_const > 1 && s_tri.length > 0 && s_tri.linear > 0) {
+            int32_t d = s_tri.timer_period - s_tri.timer_acc;
+            if (d <= 1) max_const = 1;
+            else if (d - 1 < max_const) max_const = d - 1;
+        }
+        if (max_const > 1 && s_noise.enabled && s_noise.length > 0 &&
+            (s_noise.const_vol ? s_noise.vol : s_noise.env_vol) > 0) {
+            int32_t d = s_noise.timer_period - s_noise.timer_acc;
+            if (d <= 1) max_const = 1;
+            else if (d - 1 < max_const) max_const = d - 1;
+        }
+        if (max_const > 1 && (!s_dmc.silence || !s_dmc.buf_empty || s_dmc.bytes_left > 0)) {
+            int32_t d = s_dmc.timer_period - s_dmc.timer_acc;
+            if (d <= 1) max_const = 1;
+            else if (d - 1 < max_const) max_const = d - 1;
+        }
+        step = max_const;
+
+        s_fc_cycle_acc += step;
+        apu_step_channels_int(step);
+
+        float fs = (float)step;
+        if (!s_pan_active) {
+            float m = mix_sample_f(NULL) * fs;
+            s_mix_acc += m; s_mix_acc_l += m; s_mix_acc_r += m;
+        } else {
+            float sl = 0.0f, sr = 0.0f;
+            float m = mix_stereo_sample_f(NULL, &sl, &sr);
+            s_mix_acc   += m  * fs;
+            s_mix_acc_l += sl * fs;
+            s_mix_acc_r += sr * fs;
+        }
+        s_mix_n += step;
+        s_out_acc += fs;
+        if (s_out_acc >= CYC_PER_SAMPLE) apu_emit_integrated_sample();
+        rem -= step;
+    }
+}
+
+/* Debug/shadow capture path (env-gated on RECOMP_AUDIO_DEBUG / NESRECOMP_APU_SHADOW). */
+static void apu_advance_debug(int32_t rem) {
+    for (int32_t c = 0; c < rem; c++) {
         advance_frame_seq();
-        apu_step_channels(1.0f);
-        ApuChannelLevels *lv_ptr = (s_shadow_cached || s_t0_cached) ? &s_lv_last : NULL;
+        apu_step_channels_int(1);
+        ApuChannelLevels *lv_ptr = &s_lv_last;
         if (!s_pan_active) {
             float m = mix_sample_f(lv_ptr);
             s_mix_acc   += m;
@@ -928,60 +1226,46 @@ void apu_clock_cycles(int cpu_cycles) {
         s_mix_n++;
         s_out_acc += 1.0f;
         if (s_out_acc >= CYC_PER_SAMPLE) {
-            s_out_acc -= CYC_PER_SAMPLE;
-            float avg = (s_mix_n > 0) ? s_mix_acc / (float)s_mix_n : 0.0f;
-            if (avg >  32767.0f) avg =  32767.0f;
-            if (avg < -32767.0f) avg = -32767.0f;
-
-            /* Authentic NES hardware RC filter chain: 90 Hz HPF -> 440 Hz HPF -> 14 kHz LPF */
-            float y2 = apply_nes_filter_clamp(avg, &s_hpf_x1, &s_hpf_y1, &s_hpf_y2, &s_lpf_y);
-            int16_t canon = (int16_t)y2;
-
-            int16_t out_l = canon, out_r = canon;
-            if (!s_pan_active) {
-                s_hpf_x1_l = s_hpf_x1_r = s_hpf_x1;
-                s_hpf_y1_l = s_hpf_y1_r = s_hpf_y1;
-                s_hpf_y2_l = s_hpf_y2_r = s_hpf_y2;
-                s_lpf_y_l  = s_lpf_y_r  = s_lpf_y;
-            } else {
-                float avg_l = (s_mix_n > 0) ? s_mix_acc_l / (float)s_mix_n : 0.0f;
-                float avg_r = (s_mix_n > 0) ? s_mix_acc_r / (float)s_mix_n : 0.0f;
-                if (avg_l >  32767.0f) avg_l =  32767.0f;
-                if (avg_l < -32767.0f) avg_l = -32767.0f;
-                if (avg_r >  32767.0f) avg_r =  32767.0f;
-                if (avg_r < -32767.0f) avg_r = -32767.0f;
-                out_l = (int16_t)apply_nes_filter_clamp(avg_l, &s_hpf_x1_l, &s_hpf_y1_l, &s_hpf_y2_l, &s_lpf_y_l);
-                out_r = (int16_t)apply_nes_filter_clamp(avg_r, &s_hpf_x1_r, &s_hpf_y1_r, &s_hpf_y2_r, &s_lpf_y_r);
-            }
-
-            if (s_t0_cached) {
-                /* Same averaging window as the canon mix; write the side rings
-                 * at the slot ring_push is about to fill so the streams stay
-                 * sample-aligned. */
-                float inv = (s_mix_n > 0) ? 1.0f / (float)s_mix_n : 0.0f;
-                int h = s_ring_head;
-                s_t0_ring[0][h] = (int16_t)(s_t0_acc[0] * inv * 2184.0f);
-                s_t0_ring[1][h] = (int16_t)(s_t0_acc[1] * inv * 2184.0f);
-                s_t0_ring[2][h] = (int16_t)(s_t0_acc[2] * inv * 2184.0f);
-                s_t0_ring[3][h] = (int16_t)(s_t0_acc[3] * inv * 2184.0f);
-                s_t0_ring[4][h] = (int16_t)(s_t0_acc[4] * inv * 258.0f);
-                memset(s_t0_acc, 0, sizeof(s_t0_acc));
-            }
-            if (s_shadow_cached) {
-                int16_t sh = apu_shadow_sample(canon, &s_lv_last);
-                int32_t diff = (int32_t)sh - (int32_t)canon;
-                int32_t sl = (int32_t)out_l + diff;
-                int32_t sr = (int32_t)out_r + diff;
-                if (sl >  32767) sl =  32767;
-                if (sl < -32767) sl = -32767;
-                if (sr >  32767) sr =  32767;
-                if (sr < -32767) sr = -32767;
-                ring_push_stereo(sh, (int16_t)sl, (int16_t)sr);
-            } else {
-                ring_push_stereo(canon, out_l, out_r);
-            }
-            s_mix_acc = s_mix_acc_l = s_mix_acc_r = 0.0f; s_mix_n = 0;
+            apu_emit_integrated_sample();
         }
+    }
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static void apu_flush(void) {
+    if (!s_timer_periods_ready) {
+        refresh_timer_periods();
+        s_timer_periods_ready = 1;
+    }
+    if (s_shadow_cached < 0) s_shadow_cached = apu_shadow_enabled();
+    if (s_t0_cached < 0)     s_t0_cached = recomp_audio_debug_enabled() ? 1 : 0;
+
+    int32_t rem = s_apu_pending;
+    if (rem <= 0) {
+        apu_recompute_next_cpu_event();
+        return;
+    }
+    s_apu_pending = 0;
+
+    if (!s_output_active && !s_shadow_cached && !s_t0_cached) {
+        apu_advance_silent(rem);
+    } else if (s_fast_apu && !s_shadow_cached && !s_t0_cached) {
+        apu_advance_fast(rem);
+    } else if (!s_shadow_cached && !s_t0_cached) {
+        apu_advance_active(rem);
+    } else {
+        apu_advance_debug(rem);
+    }
+    apu_recompute_next_cpu_event();
+}
+
+void apu_clock_cycles(int cpu_cycles) {
+    if (cpu_cycles <= 0) return;
+    s_apu_pending += cpu_cycles;
+    if (__builtin_expect(s_apu_pending >= s_apu_next_cpu_event, 0)) {
+        apu_flush();
     }
 }
 
@@ -993,8 +1277,9 @@ bool apu_irq_asserted(void) {
 /* Rollback resim: the output ring's producer position, and a rewind to it.
  * Only presentation -- the samples a replay would otherwise queue a second
  * time. No channel, timer or IRQ state is touched. */
-int apu_output_ring_head(void) { return s_ring_head; }
+int apu_output_ring_head(void) { apu_flush(); return s_ring_head; }
 void apu_output_ring_rewind(int head) {
+    apu_flush();
     head &= (APU_RING_SIZE - 1);
     /* Never rewind past what the consumer already took. */
     int queued_then = (head - s_ring_tail) & (APU_RING_SIZE - 1);
@@ -1007,6 +1292,7 @@ void apu_output_ring_rewind(int head) {
  * it pulls finished samples. Underrun (ring empty on a slow/odd frame) holds the
  * last sample; the DRC bridge's servo + stall-conceal absorb the slight jitter. */
 void apu_generate(int16_t *buf, int n_samples) {
+    apu_flush();
     int16_t last = 0;
     int16_t lastc[APU_T0_CHANNELS] = {0, 0, 0, 0, 0};
     int cap = (s_t0_cached == 1);
@@ -1041,6 +1327,7 @@ void apu_generate(int16_t *buf, int n_samples) {
 }
 
 void apu_generate_stereo(int16_t *buf_lr, int n_frames) {
+    apu_flush();
     int16_t last_l = 0, last_r = 0;
     int16_t lastc[APU_T0_CHANNELS] = {0, 0, 0, 0, 0};
     int cap = (s_t0_cached == 1);
@@ -1113,7 +1400,7 @@ static int cosim_put_pulse(uint8_t *b, int i, const Pulse *p) {
     i = cosim_put_u8 (b, i, p->sweep_shift);
     i = cosim_put_u8 (b, i, p->sweep_div);
     i = cosim_put_u16(b, i, p->timer);
-    i = cosim_put_f32(b, i, p->timer_acc);
+    i = cosim_put_f32(b, i, (float)p->timer_acc);
     i = cosim_put_u8 (b, i, p->seq);
     i = cosim_put_u8 (b, i, p->env_div);
     i = cosim_put_u8 (b, i, p->env_vol);
@@ -1124,6 +1411,7 @@ static int cosim_put_pulse(uint8_t *b, int i, const Pulse *p) {
 }
 
 int apu_get_state_blob(uint8_t *buf, int cap) {
+    apu_flush();
     if (cap < 256) return 0;   /* current layout is ~120 bytes; guard generously */
     int i = 0;
     i = cosim_put_pulse(buf, i, &s_p1);
@@ -1133,7 +1421,7 @@ int apu_get_state_blob(uint8_t *buf, int cap) {
     i = cosim_put_u8 (buf, i, s_tri.linear_load);
     i = cosim_put_u8 (buf, i, s_tri.linear);
     i = cosim_put_u16(buf, i, s_tri.timer);
-    i = cosim_put_f32(buf, i, s_tri.timer_acc);
+    i = cosim_put_f32(buf, i, (float)s_tri.timer_acc);
     i = cosim_put_u8 (buf, i, s_tri.seq);
     i = cosim_put_u8 (buf, i, s_tri.length);
     /* Noise */
@@ -1141,7 +1429,7 @@ int apu_get_state_blob(uint8_t *buf, int cap) {
                                       |(s_noise.mode?4:0)|(s_noise.env_start?8:0)|(s_noise.enabled?16:0)));
     i = cosim_put_u8 (buf, i, s_noise.vol);
     i = cosim_put_u8 (buf, i, s_noise.period_idx);
-    i = cosim_put_f32(buf, i, s_noise.timer_acc);
+    i = cosim_put_f32(buf, i, (float)s_noise.timer_acc);
     i = cosim_put_u16(buf, i, s_noise.lfsr);
     i = cosim_put_u8 (buf, i, s_noise.env_div);
     i = cosim_put_u8 (buf, i, s_noise.env_vol);
@@ -1158,7 +1446,7 @@ int apu_get_state_blob(uint8_t *buf, int cap) {
     i = cosim_put_u8 (buf, i, s_dmc.shift);
     i = cosim_put_u8 (buf, i, s_dmc.bits_left);
     i = cosim_put_u8 (buf, i, s_dmc.output);
-    i = cosim_put_f32(buf, i, s_dmc.timer_acc);
+    i = cosim_put_f32(buf, i, (float)s_dmc.timer_acc);
     /* Frame counter / sequencer phase */
     i = cosim_put_u8 (buf, i, (uint8_t)((s_fc_mode?1:0)|(s_fc_irq_inh?2:0)|(s_fc_irq_flag?4:0)));
     i = cosim_put_u32(buf, i, (uint32_t)s_fc_cycle_acc);
@@ -1198,13 +1486,15 @@ static int state_get_f32(const uint8_t *b, int n, int *i, float *v) {
 
 static int state_get_pulse(const uint8_t *b, int n, int *i, Pulse *p) {
     uint8_t flags, env_start, which;
+    float timer_acc_f = 0.0f;
     if (!state_get_u8(b,n,i,&p->duty) || !state_get_u8(b,n,i,&flags) ||
         !state_get_u8(b,n,i,&p->vol) || !state_get_u8(b,n,i,&p->sweep_period) ||
         !state_get_u8(b,n,i,&p->sweep_shift) || !state_get_u8(b,n,i,&p->sweep_div) ||
-        !state_get_u16(b,n,i,&p->timer) || !state_get_f32(b,n,i,&p->timer_acc) ||
+        !state_get_u16(b,n,i,&p->timer) || !state_get_f32(b,n,i,&timer_acc_f) ||
         !state_get_u8(b,n,i,&p->seq) || !state_get_u8(b,n,i,&p->env_div) ||
         !state_get_u8(b,n,i,&p->env_vol) || !state_get_u8(b,n,i,&env_start) ||
         !state_get_u8(b,n,i,&p->length) || !state_get_u8(b,n,i,&which)) return 0;
+    p->timer_acc    = (int32_t)timer_acc_f;
     p->halt         = (flags & 1) != 0;
     p->const_vol    = (flags & 2) != 0;
     p->sweep_en     = (flags & 4) != 0;
@@ -1220,7 +1510,10 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     int i = 0;
     uint8_t flags;
     uint32_t u32;
+    float f32 = 0.0f;
     if (!buf || len <= 0) return 0;
+    s_apu_pending = 0;
+    s_fast_cycles = 0;
     s_timer_periods_ready = 0;
     if (!state_get_pulse(buf,len,&i,&s_p1) || !state_get_pulse(buf,len,&i,&s_p2)) return 0;
 
@@ -1228,9 +1521,10 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
         !state_get_u8(buf,len,&i,&s_tri.linear_load) ||
         !state_get_u8(buf,len,&i,&s_tri.linear) ||
         !state_get_u16(buf,len,&i,&s_tri.timer) ||
-        !state_get_f32(buf,len,&i,&s_tri.timer_acc) ||
+        !state_get_f32(buf,len,&i,&f32) ||
         !state_get_u8(buf,len,&i,&s_tri.seq) ||
         !state_get_u8(buf,len,&i,&s_tri.length)) return 0;
+    s_tri.timer_acc = (int32_t)f32;
     s_tri.halt = (flags & 1) != 0;
     s_tri.linear_reload = (flags & 2) != 0;
     s_tri.enabled = (flags & 4) != 0;
@@ -1238,11 +1532,12 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     if (!state_get_u8(buf,len,&i,&flags) ||
         !state_get_u8(buf,len,&i,&s_noise.vol) ||
         !state_get_u8(buf,len,&i,&s_noise.period_idx) ||
-        !state_get_f32(buf,len,&i,&s_noise.timer_acc) ||
+        !state_get_f32(buf,len,&i,&f32) ||
         !state_get_u16(buf,len,&i,&s_noise.lfsr) ||
         !state_get_u8(buf,len,&i,&s_noise.env_div) ||
         !state_get_u8(buf,len,&i,&s_noise.env_vol) ||
         !state_get_u8(buf,len,&i,&s_noise.length)) return 0;
+    s_noise.timer_acc = (int32_t)f32;
     s_noise.halt = (flags & 1) != 0;
     s_noise.const_vol = (flags & 2) != 0;
     s_noise.mode = (flags & 4) != 0;
@@ -1259,7 +1554,8 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
         !state_get_u8(buf,len,&i,&s_dmc.shift) ||
         !state_get_u8(buf,len,&i,&s_dmc.bits_left) ||
         !state_get_u8(buf,len,&i,&s_dmc.output) ||
-        !state_get_f32(buf,len,&i,&s_dmc.timer_acc)) return 0;
+        !state_get_f32(buf,len,&i,&f32)) return 0;
+    s_dmc.timer_acc = (int32_t)f32;
     s_dmc.loop = (flags & 1) != 0;
     s_dmc.irq_en = (flags & 2) != 0;
     s_dmc.irq_flag = (flags & 4) != 0;
@@ -1277,6 +1573,7 @@ int apu_set_state_blob(const uint8_t *buf, int len) {
     s_dmc_stall = (int)u32;
     refresh_timer_periods();
     s_timer_periods_ready = 1;
+    apu_recompute_next_cpu_event();
 
     /* Host delivery state is deliberately not serialized. Discard queued audio
      * from the abandoned timeline and begin a fresh integration window. */
