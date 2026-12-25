@@ -7,6 +7,7 @@
  */
 #include "nes_video.h"
 #include "nes_runtime.h"
+#include "config.h"
 #include "../../common/nes_video_geometry.h"
 
 #include <math.h>
@@ -40,6 +41,12 @@ int nes_video_visible_height(void) {
 
 int nes_video_width_for_aspect(double aspect) {
     if (!(aspect > 0.0)) return 256;
+    if (g_nes_config.crt_aspect) {
+        /* CRT 4:3 pixel aspect: 256 native columns fill 4:3, so wider
+         * target aspects need proportionally fewer columns (16:9 -> 342, 21:9 -> 448). */
+        int w = 2 * (int)floor((256.0 * aspect / (4.0 / 3.0)) / 2.0 + 0.5);
+        return clamp_even_width(w);
+    }
     int vis_h = nes_video_visible_height();
     int w = 2 * (int)floor(((double)vis_h * aspect) / 2.0 + 0.5);
     return clamp_even_width(w);
@@ -48,6 +55,7 @@ int nes_video_width_for_aspect(double aspect) {
 int nes_video_width_for(NesAspectMode mode, int out_w, int out_h) {
     if (mode == NES_ASPECT_STOCK) return 256;
     double aspect;
+    double min_aspect = g_nes_config.crt_aspect ? (4.0 / 3.0) : NES_STOCK_ASPECT;
     switch (mode) {
     case NES_ASPECT_16_9: aspect = 16.0 / 9.0; break;
     case NES_ASPECT_21_9: aspect = 21.0 / 9.0; break;
@@ -55,10 +63,10 @@ int nes_video_width_for(NesAspectMode mode, int out_w, int out_h) {
     case NES_ASPECT_FIT:
         if (out_w > 0 && out_h > 0) {
             aspect = (double)out_w / (double)out_h;
-            if (aspect < NES_STOCK_ASPECT) aspect = NES_STOCK_ASPECT;
+            if (aspect < min_aspect) aspect = min_aspect;
             if (aspect > 32.0 / 9.0) aspect = 32.0 / 9.0;
         } else {
-            aspect = NES_STOCK_ASPECT;
+            aspect = min_aspect;
         }
         break;
     default:

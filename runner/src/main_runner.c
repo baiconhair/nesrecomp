@@ -772,19 +772,6 @@ static void video_alloc_buffers(void) {
  * per frame -- after SDL_RenderPresent, before the next frame renders -- so
  * g_render_width never changes while a frame is in flight. Pre-window
  * requests were applied immediately by nes_video and never reach here. */
-static int s_crt_aspect_ws_warned = 0;
-
-static void crt_aspect_warn_if_incompatible(int render_w) {
-    if (g_nes_config.crt_aspect && render_w != 256) {
-        if (!s_crt_aspect_ws_warned) {
-            fprintf(stderr, "[Video] Warning: CRT 4:3 aspect ratio (CrtAspect=1) is not compatible with widescreen and will be ignored.\n");
-            s_crt_aspect_ws_warned = 1;
-        }
-    } else {
-        s_crt_aspect_ws_warned = 0;
-    }
-}
-
 static int present_visible_height(void) {
     return g_nes_config.overscan_crop ? 224 : 240;
 }
@@ -794,8 +781,13 @@ static int present_overscan_y_offset(void) {
 }
 
 static int present_logical_width(int render_w, int vis_h) {
-    if (g_nes_config.crt_aspect && render_w == 256)
-        return (vis_h * 4 + 1) / 3; /* exact 4:3 CRT: 320x240 or 299x224 */
+    if (g_nes_config.crt_aspect) {
+        /* Stretch horizontally by CRT 4:3 pixel aspect: (vis_h * 4/3) / 256.
+         * 256 -> 320 (240p) / 299 (224p) [4:3];
+         * 342 -> 428 (240p) / 399 (224p) [16:9];
+         * 448 -> 560 (240p) / 523 (224p) [21:9]. */
+        return (int)(((int64_t)render_w * vis_h * 4 + 384) / 768);
+    }
     return render_w;
 }
 
@@ -803,7 +795,6 @@ static void video_apply_pending(void) {
     int left, right;
     if (!nes_video_take_pending(&left, &right)) return;
     nes_video_commit(left, right);
-    crt_aspect_warn_if_incompatible(g_render_width);
     /* Stale narrower/wider content would sit misaligned under the new
      * geometry until the next real render (a rendering-off frame keeps the
      * previous picture on purpose); start from black. */
@@ -3073,7 +3064,6 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         if (!hidden && g_nes_config.fullscreen == 2) win_flags |= SDL_WINDOW_FULLSCREEN;
         else if (!hidden && g_nes_config.fullscreen == 1) win_flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
 #endif
-        crt_aspect_warn_if_incompatible(g_render_width);
         int scale = g_nes_config.window_scale < 1 ? 1 : g_nes_config.window_scale;
         int init_h = present_visible_height();
         int init_w = present_logical_width(g_render_width, init_h);
@@ -3330,7 +3320,9 @@ void runner_set_linear_filter(int linear) {
 
 void runner_set_crt_aspect(int enabled) {
     g_nes_config.crt_aspect = enabled ? 1 : 0;
-    crt_aspect_warn_if_incompatible(g_render_width);
+    /* Recompute widescreen render width for the new pixel aspect ratio
+     * (e.g. 16:9 switches between 426 and 342; stock stays 256). */
+    nes_video_set_aspect_mode(nes_video_aspect_mode());
     if (s_renderer) {
         int vis_h = present_visible_height();
         int log_w = present_logical_width(g_render_width, vis_h);
