@@ -73,3 +73,39 @@ int keybinds_zapper_crosshair(void);
  * defaults so older keybinds.ini files remain immediately usable. */
 SDL_Scancode keybinds_camera_key(NesCameraBindAction action);
 int keybinds_camera_action_for_scancode(SDL_Scancode scancode);
+
+#define NES_MAX_GAME_HOTKEYS 16
+
+enum {
+    NES_HK_MOD_NONE  = 0,
+    NES_HK_MOD_SHIFT = 1 << 0,
+    NES_HK_MOD_CTRL  = 1 << 1,
+    NES_HK_MOD_ALT   = 1 << 2,
+};
+
+typedef struct {
+    SDL_Scancode scancode; /* SDL_SCANCODE_UNKNOWN when disabled ("none") */
+    uint8_t      mods;     /* bitmask of NES_HK_MOD_* */
+} NesHotkeyBinding;
+
+typedef struct {
+    const char  *key;        /* INI key under [hotkeys], e.g. "margin_style" */
+    const char  *comment;    /* optional comment line written above key */
+    SDL_Scancode default_sc;
+    uint8_t      default_mods;
+} NesGameHotkeyDef;
+
+/* Register optional game runtime hotkeys, parse [hotkeys] from keybinds.ini,
+ * and append the section with defaults if it does not exist yet (fresh installs
+ * and upgrades). Safe to skip for games without custom hotkeys. */
+void keybinds_register_hotkeys(const NesGameHotkeyDef *defs, int count);
+
+/* Retrieve current binding for a registered hotkey index. */
+NesHotkeyBinding keybinds_hotkey_get(int index);
+
+/* Returns 1 if the SDL keyboard state matches the hotkey binding
+ * (exact match on Ctrl/Alt/Shift modifiers). */
+int keybinds_hotkey_down(int index, const uint8_t *keys, int numkeys, SDL_Keymod sdl_mods);
+
+/* Returns 1 if scancode is bound to any Player 1 button. */
+int keybinds_is_p1_key(SDL_Scancode scancode);

@@ -479,3 +479,288 @@ int keybinds_camera_action_for_scancode(SDL_Scancode scancode) {
     }
     return -1;
 }
+
+/* ── Optional Game Runtime Hotkeys ([hotkeys]) ────────────────────────────── */
+
+static int              s_hotkey_count = 0;
+static NesGameHotkeyDef s_hotkey_defs[NES_MAX_GAME_HOTKEYS];
+static NesHotkeyBinding s_hotkey_bindings[NES_MAX_GAME_HOTKEYS];
+
+static int streq_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++;
+        b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static uint8_t normalize_sdl_mods(SDL_Keymod sdl_mods) {
+    uint8_t m = NES_HK_MOD_NONE;
+    if (sdl_mods & KMOD_SHIFT) m |= NES_HK_MOD_SHIFT;
+    if (sdl_mods & KMOD_CTRL)  m |= NES_HK_MOD_CTRL;
+    if (sdl_mods & KMOD_ALT)   m |= NES_HK_MOD_ALT;
+    return m;
+}
+
+static int is_reserved_hotkey_combo(SDL_Scancode sc, uint8_t mods) {
+    if (sc == SDL_SCANCODE_TAB || sc == SDL_SCANCODE_ESCAPE) return 1;
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F12) return 1;
+    if (sc == SDL_SCANCODE_RETURN && (mods & NES_HK_MOD_ALT)) return 1;
+    if (sc == SDL_SCANCODE_Z && (mods & NES_HK_MOD_CTRL) && !(mods & NES_HK_MOD_SHIFT)) return 1;
+    return 0;
+}
+
+static int is_modifier_scancode(SDL_Scancode sc) {
+    return sc == SDL_SCANCODE_LCTRL  || sc == SDL_SCANCODE_RCTRL  ||
+           sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ||
+           sc == SDL_SCANCODE_LALT   || sc == SDL_SCANCODE_RALT   ||
+           sc == SDL_SCANCODE_LGUI   || sc == SDL_SCANCODE_RGUI;
+}
+
+static const char *p1_button_name_for_scancode(SDL_Scancode sc) {
+    if (sc == SDL_SCANCODE_UNKNOWN) return NULL;
+    if (s_binds.p1.a      == sc) return "a";
+    if (s_binds.p1.b      == sc) return "b";
+    if (s_binds.p1.select == sc) return "select";
+    if (s_binds.p1.start  == sc) return "start";
+    if (s_binds.p1.up     == sc) return "up";
+    if (s_binds.p1.down   == sc) return "down";
+    if (s_binds.p1.left   == sc) return "left";
+    if (s_binds.p1.right  == sc) return "right";
+    return NULL;
+}
+
+int keybinds_is_p1_key(SDL_Scancode scancode) {
+    return p1_button_name_for_scancode(scancode) != NULL;
+}
+
+static SDL_Scancode parse_key_token(const char *name) {
+    SDL_Scancode sc = SDL_GetScancodeFromName(name);
+    if (sc != SDL_SCANCODE_UNKNOWN) return sc;
+    if (streq_ci(name, "enter") || streq_ci(name, "return")) return SDL_SCANCODE_RETURN;
+    if (streq_ci(name, "tab")) return SDL_SCANCODE_TAB;
+    if (streq_ci(name, "space")) return SDL_SCANCODE_SPACE;
+    if (streq_ci(name, "lshift")) return SDL_SCANCODE_LSHIFT;
+    if (streq_ci(name, "rshift")) return SDL_SCANCODE_RSHIFT;
+    if (streq_ci(name, "lctrl")) return SDL_SCANCODE_LCTRL;
+    if (streq_ci(name, "rctrl")) return SDL_SCANCODE_RCTRL;
+    if (streq_ci(name, "lalt")) return SDL_SCANCODE_LALT;
+    if (streq_ci(name, "ralt")) return SDL_SCANCODE_RALT;
+    if (streq_ci(name, "backslash")) return SDL_SCANCODE_BACKSLASH;
+    if (streq_ci(name, "escape") || streq_ci(name, "esc")) return SDL_SCANCODE_ESCAPE;
+    return SDL_SCANCODE_UNKNOWN;
+}
+
+static int parse_hotkey_binding(const char *raw, NesHotkeyBinding *out) {
+    if (!raw || !out) return 0;
+    char buf[128];
+    strncpy(buf, raw, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+    trim(buf);
+
+    if (!buf[0] || streq_ci(buf, "none") || streq_ci(buf, "off") || streq_ci(buf, "disabled")) {
+        out->scancode = SDL_SCANCODE_UNKNOWN;
+        out->mods = NES_HK_MOD_NONE;
+        return 1;
+    }
+
+    uint8_t mods = NES_HK_MOD_NONE;
+    char key_part[64];
+    key_part[0] = '\0';
+
+    char *p = buf;
+    while (*p) {
+        char *plus = strchr(p, '+');
+        if (plus) {
+            /* Preserve literal '+' key names like "Keypad +" or standalone "+" */
+            size_t seg_len = (size_t)(plus - p);
+            char seg[64];
+            if (seg_len >= sizeof(seg)) seg_len = sizeof(seg) - 1;
+            memcpy(seg, p, seg_len);
+            seg[seg_len] = '\0';
+            trim(seg);
+
+            if (streq_ci(seg, "ctrl") || streq_ci(seg, "control") ||
+                streq_ci(seg, "lctrl") || streq_ci(seg, "rctrl")) {
+                mods |= NES_HK_MOD_CTRL;
+                p = plus + 1;
+                continue;
+            }
+            if (streq_ci(seg, "shift") || streq_ci(seg, "lshift") || streq_ci(seg, "rshift")) {
+                mods |= NES_HK_MOD_SHIFT;
+                p = plus + 1;
+                continue;
+            }
+            if (streq_ci(seg, "alt") || streq_ci(seg, "lalt") || streq_ci(seg, "ralt")) {
+                mods |= NES_HK_MOD_ALT;
+                p = plus + 1;
+                continue;
+            }
+            /* Not a modifier prefix: treat the remainder (including '+') as the key name */
+            strncpy(key_part, p, sizeof(key_part) - 1);
+            key_part[sizeof(key_part) - 1] = '\0';
+            trim(key_part);
+            break;
+        } else {
+            strncpy(key_part, p, sizeof(key_part) - 1);
+            key_part[sizeof(key_part) - 1] = '\0';
+            trim(key_part);
+            break;
+        }
+    }
+
+    if (!key_part[0]) return 0;
+    SDL_Scancode sc = parse_key_token(key_part);
+    if (sc == SDL_SCANCODE_UNKNOWN || is_modifier_scancode(sc)) return 0;
+
+    out->scancode = sc;
+    out->mods = mods;
+    return 1;
+}
+
+static void format_hotkey_binding(SDL_Scancode sc, uint8_t mods, char *out, size_t n) {
+    if (!out || n == 0) return;
+    if (sc == SDL_SCANCODE_UNKNOWN) {
+        snprintf(out, n, "none");
+        return;
+    }
+    out[0] = '\0';
+    if (mods & NES_HK_MOD_CTRL)  strncat(out, "Ctrl+",  n - strlen(out) - 1);
+    if (mods & NES_HK_MOD_ALT)   strncat(out, "Alt+",   n - strlen(out) - 1);
+    if (mods & NES_HK_MOD_SHIFT) strncat(out, "Shift+", n - strlen(out) - 1);
+    strncat(out, scancode_to_name(sc), n - strlen(out) - 1);
+}
+
+static void append_hotkeys_section(const char *path) {
+    if (!path || !path[0] || s_hotkey_count <= 0) return;
+    int need_leading_nl = 0;
+    FILE *check = fopen(path, "rb");
+    if (check) {
+        if (fseek(check, -1, SEEK_END) == 0) {
+            int ch = fgetc(check);
+            if (ch != EOF && ch != '\n') need_leading_nl = 1;
+        }
+        fclose(check);
+    }
+
+    FILE *f = fopen(path, "a");
+    if (!f) {
+        fprintf(stderr, "[Keybinds] Warning: cannot append [hotkeys] to %s\n", path);
+        return;
+    }
+    if (need_leading_nl) fputc('\n', f);
+    fprintf(f, "\n[hotkeys]\n");
+    fprintf(f, "# Optional game runtime hotkeys (SDL key names, combos like Ctrl+M/Shift+L, or \"none\" to disable).\n");
+    fprintf(f, "# Reserved: Tab, Escape, F1-F12, Alt+Enter, Ctrl+Z.\n");
+    for (int i = 0; i < s_hotkey_count; i++) {
+        char val[96];
+        if (s_hotkey_defs[i].comment && s_hotkey_defs[i].comment[0]) {
+            fprintf(f, "# %s\n", s_hotkey_defs[i].comment);
+        }
+        format_hotkey_binding(s_hotkey_defs[i].default_sc, s_hotkey_defs[i].default_mods,
+                              val, sizeof(val));
+        fprintf(f, "%s = %s\n", s_hotkey_defs[i].key, val);
+    }
+    fclose(f);
+    printf("[Keybinds] Added [hotkeys] section to %s\n", path);
+}
+
+void keybinds_register_hotkeys(const NesGameHotkeyDef *defs, int count) {
+    s_hotkey_count = 0;
+    if (!defs || count <= 0) return;
+    if (count > NES_MAX_GAME_HOTKEYS) count = NES_MAX_GAME_HOTKEYS;
+
+    for (int i = 0; i < count; i++) {
+        s_hotkey_defs[i] = defs[i];
+        s_hotkey_bindings[i].scancode = defs[i].default_sc;
+        s_hotkey_bindings[i].mods     = defs[i].default_mods;
+    }
+    s_hotkey_count = count;
+
+    int found_section = 0;
+    if (s_ini_path[0]) {
+        FILE *f = fopen(s_ini_path, "r");
+        if (f) {
+            int in_hotkeys = 0;
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                trim(line);
+                if (!line[0] || line[0] == '#' || line[0] == ';') continue;
+                if (line[0] == '[') {
+                    char *end = strchr(line, ']');
+                    if (end) *end = '\0';
+                    in_hotkeys = streq_ci(line + 1, "hotkeys");
+                    if (in_hotkeys) found_section = 1;
+                    continue;
+                }
+                if (!in_hotkeys) continue;
+                char *eq = strchr(line, '=');
+                if (!eq) continue;
+                *eq = '\0';
+                char *key = line, *val = eq + 1;
+                trim(key); trim(val);
+
+                for (int i = 0; i < s_hotkey_count; i++) {
+                    if (!s_hotkey_defs[i].key || !streq_ci(key, s_hotkey_defs[i].key)) continue;
+                    NesHotkeyBinding parsed = { SDL_SCANCODE_UNKNOWN, NES_HK_MOD_NONE };
+                    if (!parse_hotkey_binding(val, &parsed)) {
+                        fprintf(stderr, "[Keybinds] Warning: invalid hotkey '%s' for '%s'; keeping default\n",
+                                val, s_hotkey_defs[i].key);
+                    } else if (parsed.scancode != SDL_SCANCODE_UNKNOWN &&
+                               is_reserved_hotkey_combo(parsed.scancode, parsed.mods)) {
+                        fprintf(stderr, "[Keybinds] Warning: '%s' is reserved by the runner (for '%s'); keeping default\n",
+                                val, s_hotkey_defs[i].key);
+                    } else {
+                        s_hotkey_bindings[i] = parsed;
+                    }
+                    break;
+                }
+            }
+            fclose(f);
+        }
+
+        if (!found_section) {
+            append_hotkeys_section(s_ini_path);
+        }
+    }
+
+    for (int i = 0; i < s_hotkey_count; i++) {
+        NesHotkeyBinding b = s_hotkey_bindings[i];
+        if (b.scancode == SDL_SCANCODE_UNKNOWN) continue;
+        if (b.mods == NES_HK_MOD_NONE) {
+            const char *btn = p1_button_name_for_scancode(b.scancode);
+            if (btn) {
+                fprintf(stderr,
+                        "[Keybinds] Warning: hotkey '%s' (%s) conflicts with Player 1 '%s'; hotkey will be ignored\n",
+                        s_hotkey_defs[i].key, scancode_to_name(b.scancode), btn);
+            }
+        }
+        for (int j = i + 1; j < s_hotkey_count; j++) {
+            NesHotkeyBinding b2 = s_hotkey_bindings[j];
+            if (b2.scancode == b.scancode && b2.mods == b.mods) {
+                char fmt[96];
+                format_hotkey_binding(b.scancode, b.mods, fmt, sizeof(fmt));
+                fprintf(stderr,
+                        "[Keybinds] Warning: hotkeys '%s' and '%s' share the same binding (%s)\n",
+                        s_hotkey_defs[i].key, s_hotkey_defs[j].key, fmt);
+            }
+        }
+    }
+}
+
+NesHotkeyBinding keybinds_hotkey_get(int index) {
+    NesHotkeyBinding empty = { SDL_SCANCODE_UNKNOWN, NES_HK_MOD_NONE };
+    if (index < 0 || index >= s_hotkey_count) return empty;
+    return s_hotkey_bindings[index];
+}
+
+int keybinds_hotkey_down(int index, const uint8_t *keys, int numkeys, SDL_Keymod sdl_mods) {
+    if (!keys || index < 0 || index >= s_hotkey_count) return 0;
+    NesHotkeyBinding b = s_hotkey_bindings[index];
+    if (b.scancode == SDL_SCANCODE_UNKNOWN || (int)b.scancode >= numkeys) return 0;
+    if (b.mods == NES_HK_MOD_NONE && keybinds_is_p1_key(b.scancode)) return 0;
+    if (normalize_sdl_mods(sdl_mods) != b.mods) return 0;
+    return keys[b.scancode] ? 1 : 0;
+}
