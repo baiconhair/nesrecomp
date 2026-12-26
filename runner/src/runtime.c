@@ -1115,6 +1115,25 @@ __attribute__((weak)) void game_on_cpu_boundary(uint16_t cpu_pc) {
     (void)cpu_pc;
 }
 
+static NesOamDmaFn       s_oam_dma_hook       = NULL;
+static void             *s_oam_dma_user       = NULL;
+static NesSessionResetFn s_session_reset_hook = NULL;
+static void             *s_session_reset_user = NULL;
+
+void runtime_set_oam_dma_hook(NesOamDmaFn fn, void *user) {
+    s_oam_dma_hook = fn;
+    s_oam_dma_user = user;
+}
+
+void runtime_set_session_reset_hook(NesSessionResetFn fn, void *user) {
+    s_session_reset_hook = fn;
+    s_session_reset_user = user;
+}
+
+void runtime_notify_session_reset(void) {
+    if (s_session_reset_hook) s_session_reset_hook(s_session_reset_user);
+}
+
 static void maybe_trigger_vblank_slow(int cycles);
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -1946,6 +1965,7 @@ void nes_write_slow(uint16_t addr, uint8_t val) {
                     g_oam_x16[i] = g_ppu_oam[i * 4 + 3];
             }
         }
+        if (s_oam_dma_hook) s_oam_dma_hook(val, s_oam_dma_user);
         return;
     }
     if (addr == 0x4016) {
@@ -3863,4 +3883,5 @@ void runtime_session_reset(void) {
     s_frame_start_sx=s_frame_start_sy=0;s_frame_start_t=0;s_frame_start_frame=0;
     s_irq_scanline_count=0;s_irq_scanline_frame=0;
     s_cached_mapper_type = mapper_get_type();
+    runtime_notify_session_reset();
 }

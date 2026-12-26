@@ -465,6 +465,10 @@ int savestate_deserialize(const uint8_t *buf, size_t len, int flags) {
         runtime_rebase_frame_resume(ss.resume_pc, ss.resume_tick_charged != 0);
     }
 
+    /* Clear host-side visual caches registered outside g_ram before restoring
+     * mod records so older states without a matching record never leave stale data. */
+    runtime_notify_session_reset();
+
     /* Mod section restore. Deliberately last: NES RAM/CPU/PPU state above is
      * fully applied first, so a hook's set() sees the same post-load world a
      * game_post_nmi() callback would. Unknown ids are a stderr warning, not a

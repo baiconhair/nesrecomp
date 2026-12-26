@@ -85,6 +85,20 @@ void ppu_renderer_set_sprite_alpha_hook(PpuSpriteAlphaFn fn, void *user) {
     s_sprite_alpha_user = user;
 }
 
+static PpuSpritePaletteFn s_sprite_pal_hook = NULL;
+static void              *s_sprite_pal_user = NULL;
+
+void ppu_renderer_set_sprite_palette_hook(PpuSpritePaletteFn fn, void *user) {
+    s_sprite_pal_hook = fn;
+    s_sprite_pal_user = user;
+}
+
+int ppu_renderer_get_sprite_palette_override(int oam_slot, int spr_pal,
+                                             uint32_t out_argb[3]) {
+    if (!s_sprite_pal_hook || !out_argb) return 0;
+    return s_sprite_pal_hook(oam_slot, spr_pal, out_argb, s_sprite_pal_user);
+}
+
 /* Render-IRQ diagnostic: track last IRQ fire during rendering */
 int      g_render_irq_fired    = 0;   /* 1 if IRQ fired during last render */
 int      g_render_irq_scanline = -1;  /* scanline where IRQ fired */
@@ -1299,6 +1313,8 @@ render_sprites:
         int flip_v   = (spr_attr >> 7) & 1;
         int priority = (spr_attr >> 5) & 1; /* 0=in front, 1=behind BG */
         int spr_pal  = (spr_attr & 0x03) + 4; /* sprite palettes start at $3F10, offset 4 */
+        uint32_t pal_override_argb[3];
+        int has_pal_override = ppu_renderer_get_sprite_palette_override(s, spr_pal, pal_override_argb);
 
         /* 8x16 mode: tile bit 0 selects pattern table, top tile = tile & 0xFE */
         int tile_base, tile_chr_base;
@@ -1408,8 +1424,13 @@ render_sprites:
                 }
                 if (pix_alpha <= 0.001f) continue;
 
-                uint8_t nes_color = g_ppu_pal[(spr_pal * 4 + color_idx) & 0x1F] & 0x3F;
-                uint32_t spc = g_nes_palette[nes_color];
+                uint32_t spc;
+                if (has_pal_override) {
+                    spc = pal_override_argb[color_idx - 1];
+                } else {
+                    uint8_t nes_color = g_ppu_pal[(spr_pal * 4 + color_idx) & 0x1F] & 0x3F;
+                    spc = g_nes_palette[nes_color];
+                }
                 if (pix_alpha < 0.999f && s_bg_color_snapshot) {
                     size_t off = (size_t)py * g_render_width + fb_x;
                     uint32_t bgc = s_bg_color_snapshot[off];
@@ -1600,6 +1621,8 @@ void ppu_renderer_draw_sprites_wide(uint32_t *out, int out_w, int native_x0,
         int flip_v   = (spr_attr >> 7) & 1;
         int priority = (spr_attr >> 5) & 1;
         int spr_pal  = (spr_attr & 0x03) + 4;
+        uint32_t pal_override_argb[3];
+        int has_pal_override = ppu_renderer_get_sprite_palette_override(s, spr_pal, pal_override_argb);
         int tile_base, tile_chr_base;
         if (spr_tall) {
             tile_chr_base = (spr_tile & 1) ? 0x1000 : 0x0000;
@@ -1628,8 +1651,12 @@ void ppu_renderer_draw_sprites_wide(uint32_t *out, int out_w, int native_x0,
                 if (fx < 0 || fx >= out_w) continue;
                 size_t off = (size_t)py * out_w + fx;
                 if (priority && bg_opaque && bg_opaque[off]) continue;
-                uint8_t nes_color = g_ppu_pal[(spr_pal * 4 + color_idx) & 0x1F] & 0x3F;
-                out[off] = g_nes_palette[nes_color];
+                if (has_pal_override) {
+                    out[off] = pal_override_argb[color_idx - 1];
+                } else {
+                    uint8_t nes_color = g_ppu_pal[(spr_pal * 4 + color_idx) & 0x1F] & 0x3F;
+                    out[off] = g_nes_palette[nes_color];
+                }
             }
         }
     }

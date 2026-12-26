@@ -314,6 +314,26 @@ int ppu_renderer_sprite_suppressed(int oam_slot, int x, int y);
 typedef float (*PpuSpriteAlphaFn)(int oam_slot, int x, int y, void *user);
 void ppu_renderer_set_sprite_alpha_hook(PpuSpriteAlphaFn fn, void *user);
 
+/* Optional per-slot sprite palette override hook.
+ * Returns nonzero and fills out_argb[0..2] (for color_idx 1..3) with final
+ * ARGB8888 colors. Return 0 to keep the stock palette from g_ppu_pal. */
+typedef int (*PpuSpritePaletteFn)(int oam_slot, int spr_pal,
+                                  uint32_t out_argb[3], void *user);
+void ppu_renderer_set_sprite_palette_hook(PpuSpritePaletteFn fn, void *user);
+int  ppu_renderer_get_sprite_palette_override(int oam_slot, int spr_pal,
+                                              uint32_t out_argb[3]);
+
+/* Optional hook invoked right after $4014 OAM DMA completes with the source page. */
+typedef void (*NesOamDmaFn)(uint8_t page, void *user);
+void runtime_set_oam_dma_hook(NesOamDmaFn fn, void *user);
+
+/* Optional hook invoked on runtime_session_reset() and savestate_deserialize()
+ * (before mod savestate records are restored) so host-side visual state that
+ * lives outside g_ram can be cleared cleanly. */
+typedef void (*NesSessionResetFn)(void *user);
+void runtime_set_session_reset_hook(NesSessionResetFn fn, void *user);
+void runtime_notify_session_reset(void);
+
 /* ---- Game-owned custom renderer (opt-in) -------------------------------
  *
  * A game may take over compositing of the wide framebuffer. When a hook is
