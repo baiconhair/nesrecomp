@@ -65,6 +65,7 @@ typedef struct {
     int margin_style;                /* 0 off, 1 fade, 2 border, 3 mist, 4 raw; default 1 */
     int jump_buffer_frames;          /* 0 off, 1..15 frames; default 0 */
     int coyote_time_frames;          /* 0 off, 1..15 frames; default 0 */
+    int hover_button_mode;           /* 0=up (stock NES), 1=both (A+Up), 2=jump (A only); default 0 */
 } NesConfig;
 
 extern NesConfig g_nes_config;

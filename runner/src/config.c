@@ -85,7 +85,7 @@ NesConfig g_nes_config = {
     /*smooth_sprites*/ 0, /*wide_actors*/ 0, /*reflections*/ 0,
     /*underwater_translucency*/ 0, /*emissive_lights*/ 0,
     /*clean_scrolling*/ 1, /*expand_hud*/ 1, /*margin_style*/ 1,
-    /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0,
+    /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0, /*hover_button_mode*/ 0,
 };
 
 void config_set_defaults(NesConfig *c) {
@@ -103,7 +103,7 @@ void config_set_defaults(NesConfig *c) {
         0, 100,
         0, 0, 0, 0, 0,
         1, 1, 1,
-        0, 0,
+        0, 0, 0,
     };
 #ifdef __ANDROID__
     d.widescreen = 1;
@@ -250,6 +250,16 @@ void config_load(const char *path) {
             g_nes_config.jump_buffer_frames = parse_frames_val(valstr, 6);
         else if (!strcasecmp(key, "CoyoteTime") || !strcasecmp(key, "coyote_time"))
             g_nes_config.coyote_time_frames = parse_frames_val(valstr, 6);
+        else if (!strcasecmp(key, "HoverButton") || !strcasecmp(key, "hover_button")) {
+            if (!strcasecmp(valstr, "up") || !strcasecmp(valstr, "off") || !strcasecmp(valstr, "nes"))
+                g_nes_config.hover_button_mode = 0;
+            else if (!strcasecmp(valstr, "both") || !strcasecmp(valstr, "a+up") || !strcasecmp(valstr, "up+a"))
+                g_nes_config.hover_button_mode = 1;
+            else if (!strcasecmp(valstr, "jump") || !strcasecmp(valstr, "a") || !strcasecmp(valstr, "a-only") || !strcasecmp(valstr, "jump-only"))
+                g_nes_config.hover_button_mode = 2;
+            else
+                g_nes_config.hover_button_mode = clampi(val, 0, 2);
+        }
     }
     fclose(f);
     /* Player 2 no longer has a second keyboard layout. Treat legacy keyboard
@@ -313,5 +323,10 @@ void config_save(const char *path) {
     fprintf(f, "MarginStyle = %d\n",      c->margin_style);
     fprintf(f, "JumpBuffer = %d\n",       c->jump_buffer_frames);
     fprintf(f, "CoyoteTime = %d\n",       c->coyote_time_frames);
+    {
+        const char *hb_name = (c->hover_button_mode == 1) ? "both"
+                            : (c->hover_button_mode == 2) ? "jump" : "up";
+        fprintf(f, "HoverButton = %s\n",  hb_name);
+    }
     fclose(f);
 }
