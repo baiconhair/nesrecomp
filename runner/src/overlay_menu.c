@@ -1208,8 +1208,15 @@ static int adjust_row(OverlayState *st, int dir) {
     return opt_step(st, opt, dir);
 }
 
-static void window_to_output_px(SDL_Window *win, SDL_Renderer *r,
-                                int wx, int wy, int *ox, int *oy) {
+static void mouse_to_output_px(SDL_Window *win, SDL_Renderer *r,
+                               int *ox, int *oy) {
+    /* Read raw window coordinates via SDL_GetMouseState() instead of
+     * ev.motion/ev.button: when the renderer has a non-zero logical size
+     * (e.g. 256x240), SDL2's internal RendererEventWatch rewrites mouse event
+     * coordinates into quantized logical/viewport space, breaking hit-testing
+     * against full-output overlay rects. */
+    int wx = 0, wy = 0;
+    SDL_GetMouseState(&wx, &wy);
     int win_w = 1, win_h = 1, out_w = 1, out_h = 1;
     SDL_GetWindowSize(win, &win_w, &win_h);
     SDL_GetRendererOutputSize(r, &out_w, &out_h);
@@ -1220,9 +1227,9 @@ static void window_to_output_px(SDL_Window *win, SDL_Renderer *r,
 }
 
 static int handle_mouse_move(OverlayState *st, const OverlayLayout *lay,
-                             SDL_Window *win, SDL_Renderer *r, int wx, int wy) {
+                             SDL_Window *win, SDL_Renderer *r) {
     int px = 0, py = 0;
-    window_to_output_px(win, r, wx, wy, &px, &py);
+    mouse_to_output_px(win, r, &px, &py);
 
     if (st->dragging_opt && st->cur_tab != NES_OVERLAY_TAB_MAIN) {
         return opt_set_from_slider_x(st, st->dragging_opt, &st->dragging_track, px, 0);
@@ -1261,10 +1268,10 @@ static int handle_mouse_move(OverlayState *st, const OverlayLayout *lay,
 
 static OverlayResult handle_mouse_down(OverlayState *st, const OverlayLayout *lay,
                                        SDL_Window *win, SDL_Renderer *r,
-                                       int wx, int wy, Uint8 button, int *should_close,
+                                       Uint8 button, int *should_close,
                                        int *changed_out) {
     int px = 0, py = 0;
-    window_to_output_px(win, r, wx, wy, &px, &py);
+    mouse_to_output_px(win, r, &px, &py);
 
     if (button == SDL_BUTTON_RIGHT) {
         if (st->cur_tab != NES_OVERLAY_TAB_MAIN) {
@@ -1562,20 +1569,20 @@ OverlayResult overlay_menu_run(const OverlayContext *ctx) {
                         }
                     }
                 } else if (ev.type == SDL_MOUSEMOTION) {
-                    if (handle_mouse_move(&st, &lay, ctx->window, r, ev.motion.x, ev.motion.y)) {
+                    if (handle_mouse_move(&st, &lay, ctx->window, r)) {
                         dirty = 1;
                     }
                 } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
                     int changed = 0;
                     result = handle_mouse_down(&st, &lay, ctx->window, r,
-                                               ev.button.x, ev.button.y,
                                                ev.button.button, &should_close, &changed);
                     if (changed) dirty = 1;
                 } else if (ev.type == SDL_MOUSEBUTTONUP) {
                     if (ev.button.button == SDL_BUTTON_LEFT) cancel_drag(&st);
                 } else if (ev.type == SDL_MOUSEWHEEL) {
-                    if (ev.wheel.y > 0) { move_row(&st, -1); dirty = 1; }
-                    else if (ev.wheel.y < 0) { move_row(&st, 1); dirty = 1; }
+                    int wy = (ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? -ev.wheel.y : ev.wheel.y;
+                    if (wy > 0) { move_row(&st, -1); dirty = 1; }
+                    else if (wy < 0) { move_row(&st, 1); dirty = 1; }
                 }
             } while (!should_close && result == OVERLAY_RESULT_RESUME && SDL_PollEvent(&ev));
         }
