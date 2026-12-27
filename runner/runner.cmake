@@ -43,6 +43,7 @@ set(NESRECOMP_RUNNER_SOURCES
     ${NESRECOMP_RUNNER_ROOT}/src/rollback/nes_session_config.c
     ${NESRECOMP_RUNNER_ROOT}/src/save_ram.c
     ${NESRECOMP_RUNNER_ROOT}/src/config.c
+    ${NESRECOMP_RUNNER_ROOT}/src/overlay_menu.c
     ${NESRECOMP_RUNNER_ROOT}/src/launcher.c
     ${NESRECOMP_RUNNER_ROOT}/src/crc32.c
     ${NESRECOMP_RUNNER_ROOT}/src/coroutine.c
