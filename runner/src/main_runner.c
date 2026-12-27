@@ -1005,15 +1005,15 @@ static int present_logical_width(int render_w, int vis_h) {
     return render_w;
 }
 
-static void video_apply_pending(void) {
+static int video_apply_pending(void) {
     int left, right;
-    if (!nes_video_take_pending(&left, &right)) return;
+    if (!nes_video_take_pending(&left, &right)) return 0;
     nes_video_commit(left, right);
     /* Stale narrower/wider content would sit misaligned under the new
      * geometry until the next real render (a rendering-off frame keeps the
      * previous picture on purpose); start from black. */
     memset(s_framebuf, 0, VIDEO_BUF_BYTES);
-    if (!s_renderer) return;
+    if (!s_renderer) return 1;
     int vis_h = present_visible_height();
     int log_w = present_logical_width(g_render_width, vis_h);
     if (s_texture) SDL_DestroyTexture(s_texture);
@@ -1056,6 +1056,7 @@ static void video_apply_pending(void) {
            nes_video_aspect_name(nes_video_aspect_mode()));
     s_border_logical_active = 0;
     border_invalidate_geometry();
+    return 1;
 }
 
 static void zapper_on_demand_render(void) {
@@ -1807,6 +1808,10 @@ const struct NesOverlayOption * __attribute__((weak)) game_get_overlay_options(i
     return NULL;
 }
 
+int __attribute__((weak)) game_get_max_players(void) {
+    return 0;
+}
+
 static void present_frame_to_renderer(int draw_osd, int do_present) {
     if (!s_renderer) return;
     /* Present-time palette swap (opt-in, default Raw = passthrough). Raw
@@ -1967,7 +1972,19 @@ static void present_frame_to_renderer(int draw_osd, int do_present) {
 }
 
 static void overlay_present_background(void) {
-    video_apply_pending();
+    if (video_apply_pending()) {
+        /* Re-render current PPU state at the new width without advancing
+         * CPU/IRQs so Aspect Ratio and CRT 4:3 updates preview live. */
+        extern int g_disable_render_irq;
+        int old_disable_render_irq = g_disable_render_irq;
+        g_disable_render_irq = 1;
+        if (g_dot_ppu_on)
+            ppu_dot_render_snapshot(s_framebuf);
+        else
+            ppu_render_frame(s_framebuf);
+        g_disable_render_irq = old_disable_render_irq;
+        game_post_render(s_framebuf);
+    }
     present_frame_to_renderer(0, 0);
 }
 

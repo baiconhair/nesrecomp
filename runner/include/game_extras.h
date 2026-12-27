@@ -107,3 +107,7 @@ int game_on_interp_pc(uint16_t *ipc_inout);
  * or NULL / 0 when the game has no custom overlay entries. */
 struct NesOverlayOption;
 const struct NesOverlayOption *game_get_overlay_options(int *out_count);
+
+/* Optional maximum number of local player seats exposed in the overlay
+ * Controls tab (return 0 to use the runner's NESRECOMP_INPUT_SEATS default). */
+int game_get_max_players(void);
