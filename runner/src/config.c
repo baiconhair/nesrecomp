@@ -6,6 +6,7 @@
 #include "pillarbox_border.h"
 
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <ctype.h>
@@ -158,6 +159,9 @@ static int parse_frames_val(const char *valstr, int default_frames) {
     return clampi(atoi(valstr), 0, 15);
 }
 
+static NesConfig s_persisted_config;
+static int       s_has_persisted_config = 0;
+
 void config_load(const char *path) {
     config_set_defaults(&g_nes_config);
     FILE *f = fopen(path, "r");
@@ -282,12 +286,13 @@ void config_load(const char *path) {
      * selections as disabled; P2 is assigned explicitly to a gamepad/netplay. */
     if (NESRECOMP_INPUT_SEATS == 2 && g_nes_config.player_src[1] == 1)
         g_nes_config.player_src[1] = 0;
+    s_persisted_config = g_nes_config;
+    s_has_persisted_config = 1;
 }
 
-void config_save(const char *path) {
+static void config_write_struct(const char *path, const NesConfig *c) {
     FILE *f = fopen(path, "w");
     if (!f) { fprintf(stderr, "[Config] Cannot write %s\n", path); return; }
-    const NesConfig *c = &g_nes_config;
     fprintf(f, "# NESRecomp settings — edited by the launcher's Settings view.\n");
     fprintf(f, "[Display]\n");
     fprintf(f, "WindowScale = %d\n",   c->window_scale);
@@ -351,4 +356,34 @@ void config_save(const char *path) {
         fprintf(f, "HoverButton = %s\n",  hb_name);
     }
     fclose(f);
+}
+
+void config_save(const char *path) {
+    config_write_struct(path, &g_nes_config);
+    s_persisted_config = g_nes_config;
+    s_has_persisted_config = 1;
+}
+
+void config_set_persisted_field(size_t offset, size_t size, const void *value) {
+    if (!value || size == 0 || offset > sizeof(NesConfig) || size > sizeof(NesConfig) - offset)
+        return;
+    if (!s_has_persisted_config) {
+        s_persisted_config = g_nes_config;
+        s_has_persisted_config = 1;
+    }
+    memcpy((uint8_t *)&s_persisted_config + offset, value, size);
+}
+
+void config_save_persisted(const char *path) {
+    if (!path) return;
+    if (!s_has_persisted_config) {
+        s_persisted_config = g_nes_config;
+        s_has_persisted_config = 1;
+    }
+    config_write_struct(path, &s_persisted_config);
+}
+
+void config_save_field(size_t offset, size_t size, const void *value, const char *path) {
+    config_set_persisted_field(offset, size, value);
+    config_save_persisted(path);
 }

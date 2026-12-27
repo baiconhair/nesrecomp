@@ -90,5 +90,23 @@ const char *config_path(void);
  * keys found). Missing/unreadable file => pure defaults. */
 void config_load(const char *path);
 
-/* Write g_nes_config to config.ini at `path`. */
+/* Write g_nes_config to config.ini at `path` (also refreshes the snapshot). */
 void config_save(const char *path);
+
+/* Update a single field inside the disk-backed snapshot without touching disk.
+ * Used when two coupled keys (e.g. AspectMode + Widescreen) must be flushed
+ * atomically with a single config_save_persisted() call. */
+void config_set_persisted_field(size_t offset, size_t size, const void *value);
+
+/* Write the disk-backed snapshot to `path` (preserving any keys whose live
+ * values in g_nes_config were overridden by CLI flags or NESRECOMP_* env). */
+void config_save_persisted(const char *path);
+
+/* Update a single field in the disk-backed snapshot and flush it to `path`. */
+void config_save_field(size_t offset, size_t size, const void *value, const char *path);
+
+/* Convenience macro for persisting a single int field from g_nes_config. */
+#define CONFIG_SAVE_INT_FIELD(field, val, path) \
+    do { int _cfg_v = (val); \
+         config_save_field(offsetof(NesConfig, field), sizeof(int), &_cfg_v, (path)); \
+    } while (0)
