@@ -46,9 +46,10 @@ static const SDL_Color C_PILL_ON_BG = {  22,  74,  60, 255 };
 static const SDL_Color C_PILL_OF_BG = {  40,  46,  64, 255 };
 static const SDL_Color C_PILL_OF_BD = {  76,  88, 114, 255 };
 
+static const SDL_Color C_WARN_BG    = {  62,  46,  14, 230 };
+
 /* ---- Declarative Engine Options ---- */
 static const char *const s_aspect_choices[] = { "Stock", "16:9", "21:9", "32:9", "Fit" };
-static const char *const s_zoom_choices[]   = { "100%", "115%", "125%" };
 static const char *const s_pal_choices[]    = { "Raw", "2C02", "FBX" };
 static const char *const s_border_choices[] = { "Off", "Blur", "Color Match", "Bezel" };
 static const char *const s_fs_choices[]     = { "Off", "Borderless", "Exclusive" };
@@ -74,10 +75,6 @@ static const NesOverlayOption s_engine_options[] = {
       "Expand viewport width (Stock 4:3, Widescreen, or Fit window).",
       NES_OPT_ENUM, offsetof(NesConfig, aspect_mode), 0, 4, 1, s_aspect_choices, NULL, NULL,
       NES_OPT_FLAG_NONE, apply_aspect_mode, NULL },
-    { "zoom_mode", NES_OVERLAY_TAB_VIDEO, "Zoom Mode",
-      "Crop vertical scanlines to zoom the playfield.",
-      NES_OPT_ENUM, offsetof(NesConfig, zoom_mode), 0, 2, 1, s_zoom_choices, NULL, NULL,
-      NES_OPT_FLAG_NONE, runner_set_zoom_mode, NULL },
     { "crt_aspect", NES_OVERLAY_TAB_VIDEO, "CRT 4:3 Aspect",
       "Stretch pixels to authentic CRT 8:7 pixel aspect ratio.",
       NES_OPT_BOOL, offsetof(NesConfig, crt_aspect), 0, 1, 1, NULL, NULL, NULL,
@@ -129,11 +126,18 @@ static const NesOverlayOption s_engine_options[] = {
       NES_OPT_INT, offsetof(NesConfig, volume), 0, 100, 5, NULL, NULL, "%",
       NES_OPT_FLAG_NONE, NULL, NULL },
 
-    /* Controls */
+    /* Controls (Player 1 — always shown) */
     { "p1_source", NES_OVERLAY_TAB_CONTROLS, "P1 Input Source",
       "Device(s) bound to Player 1.",
       NES_OPT_ENUM, offsetof(NesConfig, player_src[0]), 0, 3, 1, s_p1_src_choices, NULL, NULL,
       NES_OPT_FLAG_NONE, NULL, NULL },
+    { "p1_deadzone", NES_OVERLAY_TAB_CONTROLS, "P1 Stick Deadzone",
+      "Analog stick deadzone threshold for Player 1.",
+      NES_OPT_INT, offsetof(NesConfig, deadzone[0]), 0, 100, 5, NULL, NULL, "%",
+      NES_OPT_FLAG_NONE, NULL, NULL },
+};
+
+static const NesOverlayOption s_p2_options[] = {
 #if NESRECOMP_INPUT_SEATS == 2
     { "p2_source", NES_OVERLAY_TAB_CONTROLS, "P2 Input Source",
       "Device bound to Player 2 (Gamepad or disabled).",
@@ -144,34 +148,33 @@ static const NesOverlayOption s_engine_options[] = {
       "Device bound to Player 2.",
       NES_OPT_ENUM, offsetof(NesConfig, player_src[1]), 0, 2, 1, s_px_src_choices, NULL, NULL,
       NES_OPT_FLAG_NONE, NULL, NULL },
+#endif
+    { "p2_deadzone", NES_OVERLAY_TAB_CONTROLS, "P2 Stick Deadzone",
+      "Analog stick deadzone threshold for Player 2.",
+      NES_OPT_INT, offsetof(NesConfig, deadzone[1]), 0, 100, 5, NULL, NULL, "%",
+      NES_OPT_FLAG_NONE, NULL, NULL },
+};
+
+#if NESRECOMP_INPUT_SEATS > 2
+static const NesOverlayOption s_p34_options[] = {
     { "p3_source", NES_OVERLAY_TAB_CONTROLS, "P3 Input Source",
       "Device bound to Player 3.",
       NES_OPT_ENUM, offsetof(NesConfig, player_src[2]), 0, 2, 1, s_px_src_choices, NULL, NULL,
+      NES_OPT_FLAG_NONE, NULL, NULL },
+    { "p3_deadzone", NES_OVERLAY_TAB_CONTROLS, "P3 Stick Deadzone",
+      "Analog stick deadzone threshold for Player 3.",
+      NES_OPT_INT, offsetof(NesConfig, deadzone[2]), 0, 100, 5, NULL, NULL, "%",
       NES_OPT_FLAG_NONE, NULL, NULL },
     { "p4_source", NES_OVERLAY_TAB_CONTROLS, "P4 Input Source",
       "Device bound to Player 4.",
       NES_OPT_ENUM, offsetof(NesConfig, player_src[3]), 0, 2, 1, s_px_src_choices, NULL, NULL,
       NES_OPT_FLAG_NONE, NULL, NULL },
-#endif
-    { "p1_deadzone", NES_OVERLAY_TAB_CONTROLS, "P1 Stick Deadzone",
-      "Analog stick deadzone threshold for Player 1.",
-      NES_OPT_INT, offsetof(NesConfig, deadzone[0]), 0, 100, 5, NULL, NULL, "%",
-      NES_OPT_FLAG_NONE, NULL, NULL },
-    { "p2_deadzone", NES_OVERLAY_TAB_CONTROLS, "P2 Stick Deadzone",
-      "Analog stick deadzone threshold for Player 2.",
-      NES_OPT_INT, offsetof(NesConfig, deadzone[1]), 0, 100, 5, NULL, NULL, "%",
-      NES_OPT_FLAG_NONE, NULL, NULL },
-#if NESRECOMP_INPUT_SEATS > 2
-    { "p3_deadzone", NES_OVERLAY_TAB_CONTROLS, "P3 Stick Deadzone",
-      "Analog stick deadzone threshold for Player 3.",
-      NES_OPT_INT, offsetof(NesConfig, deadzone[2]), 0, 100, 5, NULL, NULL, "%",
-      NES_OPT_FLAG_NONE, NULL, NULL },
     { "p4_deadzone", NES_OVERLAY_TAB_CONTROLS, "P4 Stick Deadzone",
       "Analog stick deadzone threshold for Player 4.",
       NES_OPT_INT, offsetof(NesConfig, deadzone[3]), 0, 100, 5, NULL, NULL, "%",
       NES_OPT_FLAG_NONE, NULL, NULL },
-#endif
 };
+#endif
 
 static const char *const s_tab_names[NES_OVERLAY_TAB_COUNT] = {
     "Main", "Video", "Audio", "Controls", "Game"
@@ -187,10 +190,23 @@ enum {
 };
 
 #define MAX_TAB_OPTS 32
+#define MAX_RESTART_TRACK 16
 #define STICK_PRESS_TH   18000
 #define STICK_RELEASE_TH 10000
 #define REPEAT_DELAY_MS  380
 #define REPEAT_RATE_MS    85
+
+/* Session-initial values for NES_OPT_FLAG_RESTART options so the "*" badge
+ * only appears after the user actually changes one during this process. */
+static int         s_restart_boot_captured = 0;
+static const char *s_restart_boot_keys[MAX_RESTART_TRACK];
+static int         s_restart_boot_vals[MAX_RESTART_TRACK];
+static int         s_restart_boot_count = 0;
+
+/* Proportional horizontal metrics derived once from runner_get_font8(). */
+static int     s_glyph_init = 0;
+static uint8_t s_glyph_min_x[96];
+static uint8_t s_glyph_adv[96];
 
 typedef struct {
     SDL_Rect tab_rects[NES_OVERLAY_TAB_COUNT];
@@ -224,6 +240,8 @@ typedef struct {
     int                     axis_dir_y;
     uint64_t                next_rep_x_ms;
     uint64_t                next_rep_y_ms;
+    /* Built-in defaults snapshot for per-option reset */
+    NesConfig               defaults;
 } OverlayState;
 
 /* ---- Small helpers ---- */
@@ -240,6 +258,53 @@ static int opt_get_int(const NesOverlayOption *opt) {
         memcpy(&v, (const uint8_t *)&g_nes_config + opt->field_offset, sizeof(int));
     }
     return v;
+}
+
+static int opt_get_default_int(const OverlayState *st, const NesOverlayOption *opt) {
+    int v = 0;
+    if (opt->field_offset + sizeof(int) <= sizeof(NesConfig)) {
+        memcpy(&v, (const uint8_t *)&st->defaults + opt->field_offset, sizeof(int));
+    }
+    return v;
+}
+
+static int opt_is_default(const OverlayState *st, const NesOverlayOption *opt) {
+    return opt_get_int(opt) == opt_get_default_int(st, opt);
+}
+
+static int opt_needs_restart(const NesOverlayOption *opt) {
+    if (!(opt->flags & NES_OPT_FLAG_RESTART)) return 0;
+    for (int i = 0; i < s_restart_boot_count; i++) {
+        if (s_restart_boot_keys[i] && strcmp(s_restart_boot_keys[i], opt->key) == 0) {
+            return opt_get_int(opt) != s_restart_boot_vals[i];
+        }
+    }
+    return 0;
+}
+
+static int any_option_needs_restart(const OverlayState *st) {
+    for (int t = 0; t < NES_OVERLAY_TAB_COUNT; t++) {
+        for (int i = 0; i < st->opt_count[t]; i++) {
+            if (opt_needs_restart(st->opts[t][i])) return 1;
+        }
+    }
+    return 0;
+}
+
+static void capture_restart_boot_vals(const OverlayState *st) {
+    if (s_restart_boot_captured) return;
+    s_restart_boot_count = 0;
+    for (int t = 0; t < NES_OVERLAY_TAB_COUNT; t++) {
+        for (int i = 0; i < st->opt_count[t]; i++) {
+            const NesOverlayOption *o = st->opts[t][i];
+            if ((o->flags & NES_OPT_FLAG_RESTART) && s_restart_boot_count < MAX_RESTART_TRACK) {
+                s_restart_boot_keys[s_restart_boot_count] = o->key;
+                s_restart_boot_vals[s_restart_boot_count] = opt_get_int(o);
+                s_restart_boot_count++;
+            }
+        }
+    }
+    s_restart_boot_captured = 1;
 }
 
 static int opt_choice_count(const NesOverlayOption *opt) {
@@ -321,19 +386,29 @@ static void set_status(OverlayState *st, const char *msg, uint64_t ms) {
     st->status_until_ms = SDL_GetTicks64() + ms;
 }
 
+static void opt_reset_to_default(OverlayState *st, const NesOverlayOption *opt) {
+    int def_val = opt_get_default_int(st, opt);
+    int cur_val = opt_get_int(opt);
+    char msg[96];
+    if (cur_val == def_val) {
+        snprintf(msg, sizeof(msg), "Already default");
+        set_status(st, msg, 1800);
+        return;
+    }
+    opt_apply_and_persist(opt, def_val);
+    snprintf(msg, sizeof(msg), "Reset: %s", opt->label ? opt->label : opt->key);
+    set_status(st, msg, 2200);
+}
+
 static int tab_item_count(const OverlayState *st, int tab) {
     if (tab == NES_OVERLAY_TAB_MAIN) return MAIN_ACT_COUNT;
     return st->opt_count[tab];
 }
 
-static void collect_options(OverlayState *st) {
-    memset(st->opt_count, 0, sizeof(st->opt_count));
-    memset(st->tab_present, 0, sizeof(st->tab_present));
-    st->tab_present[NES_OVERLAY_TAB_MAIN] = 1;
-
-    int eng_n = (int)(sizeof(s_engine_options) / sizeof(s_engine_options[0]));
-    for (int i = 0; i < eng_n; i++) {
-        const NesOverlayOption *o = &s_engine_options[i];
+static void register_opt_list(OverlayState *st, const NesOverlayOption *list, int count) {
+    if (!list || count <= 0) return;
+    for (int i = 0; i < count; i++) {
+        const NesOverlayOption *o = &list[i];
         if (o->flags & NES_OPT_FLAG_HIDE) continue;
         int t = (int)o->tab;
         if (t >= 0 && t < NES_OVERLAY_TAB_COUNT && st->opt_count[t] < MAX_TAB_OPTS) {
@@ -341,20 +416,33 @@ static void collect_options(OverlayState *st) {
             st->tab_present[t] = 1;
         }
     }
+}
+
+static void collect_options(OverlayState *st) {
+    memset(st->opt_count, 0, sizeof(st->opt_count));
+    memset(st->tab_present, 0, sizeof(st->tab_present));
+    st->tab_present[NES_OVERLAY_TAB_MAIN] = 1;
+
+    int max_players = game_get_max_players();
+    if (max_players <= 0) max_players = NESRECOMP_INPUT_SEATS;
+
+    register_opt_list(st, s_engine_options,
+                      (int)(sizeof(s_engine_options) / sizeof(s_engine_options[0])));
+    if (max_players >= 2) {
+        register_opt_list(st, s_p2_options,
+                          (int)(sizeof(s_p2_options) / sizeof(s_p2_options[0])));
+    }
+#if NESRECOMP_INPUT_SEATS > 2
+    if (max_players >= 3) {
+        register_opt_list(st, s_p34_options,
+                          (int)(sizeof(s_p34_options) / sizeof(s_p34_options[0])));
+    }
+#endif
 
     int game_n = 0;
     const NesOverlayOption *game_opts = game_get_overlay_options(&game_n);
-    if (game_opts && game_n > 0) {
-        for (int i = 0; i < game_n; i++) {
-            const NesOverlayOption *o = &game_opts[i];
-            if (o->flags & NES_OPT_FLAG_HIDE) continue;
-            int t = (int)o->tab;
-            if (t >= 0 && t < NES_OVERLAY_TAB_COUNT && st->opt_count[t] < MAX_TAB_OPTS) {
-                st->opts[t][st->opt_count[t]++] = o;
-                st->tab_present[t] = 1;
-            }
-        }
-    }
+    register_opt_list(st, game_opts, game_n);
+    capture_restart_boot_vals(st);
 }
 
 static void switch_tab(OverlayState *st, int dir) {
@@ -391,34 +479,88 @@ static void move_row(OverlayState *st, int dir) {
 }
 
 /* ---- Rendering primitives ---- */
-static void draw_str(SDL_Renderer *r, int x, int y, const char *s, int sc, SDL_Color col) {
-    if (!s || !*s) return;
+static void init_glyph_metrics(void) {
+    if (s_glyph_init) return;
     const uint8_t (*font)[8] = runner_get_font8();
-    SDL_SetRenderDrawColor(r, col.r, col.g, col.b, col.a);
-    int cx = x;
-    for (; *s; s++, cx += 8 * sc) {
-        unsigned char uc = (unsigned char)*s;
-        if (uc == ' ') continue;
-        if (uc < 0x20 || uc > 0x7F) uc = '?';
-        const uint8_t *glyph = font[uc - 0x20];
+    int digit_adv = 6;
+    for (int i = 0; i < 96; i++) {
+        char c = (char)(i + 0x20);
+        if (c == ' ') {
+            s_glyph_min_x[i] = 0;
+            s_glyph_adv[i] = 4;
+            continue;
+        }
+        int min_x = 8, max_x = -1;
         for (int gy = 0; gy < 8; gy++) {
-            uint8_t row = glyph[gy];
-            if (!row) continue;
-            int gx = 0;
-            while (gx < 8) {
-                while (gx < 8 && !(row & (1u << gx))) gx++;
-                if (gx >= 8) break;
-                int start = gx;
-                while (gx < 8 && (row & (1u << gx))) gx++;
-                SDL_Rect px = { cx + start * sc, y + gy * sc, (gx - start) * sc, sc };
-                SDL_RenderFillRect(r, &px);
+            uint8_t row = font[i][gy];
+            for (int gx = 0; gx < 8; gx++) {
+                if (row & (1u << gx)) {
+                    if (gx < min_x) min_x = gx;
+                    if (gx > max_x) max_x = gx;
+                }
+            }
+        }
+        if (max_x < 0) {
+            s_glyph_min_x[i] = 0;
+            s_glyph_adv[i] = 4;
+        } else {
+            s_glyph_min_x[i] = (uint8_t)min_x;
+            s_glyph_adv[i] = (uint8_t)((max_x - min_x + 1) + 1);
+            if (c >= '0' && c <= '9' && s_glyph_adv[i] > digit_adv) {
+                digit_adv = s_glyph_adv[i];
             }
         }
     }
+    /* Keep digits tabular so sliders and percentages do not jitter. */
+    for (int d = '0'; d <= '9'; d++) {
+        int idx = d - 0x20;
+        if (s_glyph_adv[idx] < digit_adv) s_glyph_adv[idx] = (uint8_t)digit_adv;
+    }
+    s_glyph_init = 1;
+}
+
+static int glyph_idx(char c) {
+    unsigned char uc = (unsigned char)c;
+    if (uc < 0x20 || uc > 0x7F) return '?' - 0x20;
+    return (int)uc - 0x20;
 }
 
 static int text_w(const char *s, int sc) {
-    return s ? (int)strlen(s) * 8 * sc : 0;
+    if (!s || !*s) return 0;
+    init_glyph_metrics();
+    int w = 0;
+    for (; *s; s++) w += s_glyph_adv[glyph_idx(*s)] * sc;
+    return w > 0 ? (w - sc) : 0; /* drop trailing 1px gap */
+}
+
+static void draw_str(SDL_Renderer *r, int x, int y, const char *s, int sc, SDL_Color col) {
+    if (!s || !*s) return;
+    init_glyph_metrics();
+    const uint8_t (*font)[8] = runner_get_font8();
+    SDL_SetRenderDrawColor(r, col.r, col.g, col.b, col.a);
+    int cx = x;
+    for (; *s; s++) {
+        int idx = glyph_idx(*s);
+        int adv = s_glyph_adv[idx] * sc;
+        if (*s != ' ') {
+            int ox = s_glyph_min_x[idx];
+            const uint8_t *glyph = font[idx];
+            for (int gy = 0; gy < 8; gy++) {
+                uint8_t row = glyph[gy];
+                if (!row) continue;
+                int gx = ox;
+                while (gx < 8) {
+                    while (gx < 8 && !(row & (1u << gx))) gx++;
+                    if (gx >= 8) break;
+                    int start = gx;
+                    while (gx < 8 && (row & (1u << gx))) gx++;
+                    SDL_Rect px = { cx + (start - ox) * sc, y + gy * sc, (gx - start) * sc, sc };
+                    SDL_RenderFillRect(r, &px);
+                }
+            }
+        }
+        cx += adv;
+    }
 }
 
 static void draw_rect_fill(SDL_Renderer *r, const SDL_Rect *rc, SDL_Color col) {
@@ -437,20 +579,61 @@ static int pt_in(int x, int y, const SDL_Rect *rc) {
            y >= rc->y && y < rc->y + rc->h;
 }
 
-static void format_clipped(char *dst, size_t dst_len, const char *src, int max_chars) {
-    if (!src) { dst[0] = '\0'; return; }
-    int len = (int)strlen(src);
-    if (max_chars < 4 || len <= max_chars) {
-        snprintf(dst, dst_len, "%s", src);
-        return;
+static void format_clipped_px(char *dst, size_t dst_len, const char *src, int max_px, int sc) {
+    if (!src || dst_len == 0) { if (dst_len) dst[0] = '\0'; return; }
+    snprintf(dst, dst_len, "%s", src);
+    if (max_px <= 0 || text_w(dst, sc) <= max_px) return;
+    size_t len = strlen(dst);
+    while (len > 0) {
+        dst[len - 1] = '\0';
+        char probe[128];
+        snprintf(probe, sizeof(probe), "%s..", dst);
+        if (text_w(probe, sc) <= max_px) {
+            snprintf(dst, dst_len, "%s", probe);
+            return;
+        }
+        len--;
     }
-    int keep = max_chars - 2;
-    if (keep >= (int)dst_len - 3) keep = (int)dst_len - 4;
-    if (keep < 0) keep = 0;
-    memcpy(dst, src, (size_t)keep);
-    dst[keep] = '.';
-    dst[keep + 1] = '.';
-    dst[keep + 2] = '\0';
+}
+
+static int wrap_two_lines(const char *src, int max_px, int sc,
+                          char *l1, size_t l1_len, char *l2, size_t l2_len) {
+    l1[0] = '\0';
+    l2[0] = '\0';
+    if (!src || !*src) return 0;
+    if (text_w(src, sc) <= max_px) {
+        snprintf(l1, l1_len, "%s", src);
+        return 1;
+    }
+    const char *best_split = NULL;
+    const char *p = src;
+    char tmp[160];
+    while (*p) {
+        if (*p == ' ') {
+            size_t n = (size_t)(p - src);
+            if (n >= sizeof(tmp)) break;
+            memcpy(tmp, src, n);
+            tmp[n] = '\0';
+            if (text_w(tmp, sc) <= max_px) best_split = p;
+            else break;
+        }
+        p++;
+    }
+    if (!best_split) {
+        format_clipped_px(l1, l1_len, src, max_px, sc);
+        return 1;
+    }
+    size_t n1 = (size_t)(best_split - src);
+    if (n1 >= l1_len) n1 = l1_len - 1;
+    memcpy(l1, src, n1);
+    l1[n1] = '\0';
+    const char *rest = best_split + 1;
+    while (*rest == ' ') rest++;
+    if (*rest) {
+        format_clipped_px(l2, l2_len, rest, max_px, sc);
+        return 2;
+    }
+    return 1;
 }
 
 /* ---- Layout + Render ---- */
@@ -481,17 +664,17 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
     int ch = 8 * sc;
 
     int pad_x = 8 * sc;
-    int panel_w = out_w - 24;
-    int want_w = 46 * ch + pad_x * 2;
+    int panel_w = out_w - 16;
+    int want_w = 54 * ch;
     if (panel_w > want_w) panel_w = want_w;
     if (panel_w < 300) panel_w = out_w > 300 ? 300 : out_w;
 
     int hdr_h = ch + 8 * sc;
     int tab_h = ch + 7 * sc;
-    int foot_h = ch * 2 + 12 * sc;
+    int foot_h = ch * 3 + 16 * sc; /* 2 wrapped help lines + legend/restart bar */
     int row_h = ch + 6 * sc;
-    int max_panel_h = out_h - 24;
-    int panel_h = max_panel_h > 640 * sc / 2 ? 640 * sc / 2 : max_panel_h;
+    int max_panel_h = out_h - 16;
+    int panel_h = max_panel_h > 680 * sc / 2 ? 680 * sc / 2 : max_panel_h;
     if (panel_h < hdr_h + tab_h + foot_h + row_h * 4)
         panel_h = max_panel_h;
 
@@ -575,18 +758,16 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
     ensure_scroll_visible(st, visible_rows);
     lay->first_row_index = st->scroll;
 
-    int ctrl_zone_w = 18 * ch;
-    int max_ctrl_w = (lay->panel.w - pad_x * 2) * 44 / 100;
+    int ctrl_zone_w = text_w("Color Match", sc) + 6 * ch;
+    int min_ctrl_w = 14 * ch;
+    if (ctrl_zone_w < min_ctrl_w) ctrl_zone_w = min_ctrl_w;
+    int max_ctrl_w = (lay->panel.w - pad_x * 2) * 38 / 100;
     if (ctrl_zone_w > max_ctrl_w) ctrl_zone_w = max_ctrl_w;
     int row_x = lay->panel.x + pad_x / 2;
     int row_w = lay->panel.w - pad_x;
     if (total > visible_rows) row_w -= 4 * sc; /* scrollbar room */
 
-    int any_restart_on_tab = 0;
-    for (int i = 0; i < total && st->cur_tab != NES_OVERLAY_TAB_MAIN; i++) {
-        if (st->opts[st->cur_tab][i]->flags & NES_OPT_FLAG_RESTART)
-            any_restart_on_tab = 1;
-    }
+    int pending_restart = any_option_needs_restart(st);
 
     const char *footer_help = "";
     int drawn = 0;
@@ -656,24 +837,29 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
         } else {
             const NesOverlayOption *opt = st->opts[st->cur_tab][i];
             int enabled = opt->is_enabled ? opt->is_enabled() : 1;
-            int restart = (opt->flags & NES_OPT_FLAG_RESTART) != 0;
+            int restart = opt_needs_restart(opt);
+            int modified = !opt_is_default(st, opt);
             if (sel) footer_help = opt->help ? opt->help : "";
 
             int label_area_w = rr.w - ctrl_zone_w - pad_x;
-            int max_lbl_chars = label_area_w / ch;
-            if (restart) max_lbl_chars -= 2;
+            int max_lbl_px = label_area_w - (restart ? (ch + sc * 4) : (modified ? sc * 6 : 0));
             char lbl[64];
-            format_clipped(lbl, sizeof(lbl), opt->label, max_lbl_chars);
+            format_clipped_px(lbl, sizeof(lbl), opt->label, max_lbl_px, sc);
             draw_str(r, lx, ty, lbl, sc, enabled ? C_TEXT : C_TEXT_MUTED);
+            int after_lbl_x = lx + text_w(lbl, sc) + sc * 3;
             if (restart) {
-                draw_str(r, lx + text_w(lbl, sc) + sc * 2, ty, "*", sc, C_WARN);
+                draw_str(r, after_lbl_x, ty, "*", sc, C_WARN);
+            } else if (modified) {
+                int ds = sc >= 2 ? sc * 2 : 2;
+                SDL_Rect dot = { after_lbl_x, rr.y + (rr.h - ds) / 2, ds, ds };
+                draw_rect_fill(r, &dot, C_ACCENT);
             }
 
             int val = opt_get_int(opt);
             int ctrl_x = rr.x + rr.w - ctrl_zone_w;
             if (opt->type == NES_OPT_BOOL) {
                 const char *txt = val ? "ON" : "OFF";
-                int pill_w = 5 * ch;
+                int pill_w = text_w("OFF", sc) + 3 * ch;
                 SDL_Rect pill = { rr.x + rr.w - pad_x / 2 - pill_w, rr.y + 2 * sc,
                                   pill_w, rr.h - 4 * sc };
                 draw_rect_fill(r, &pill, val ? C_PILL_ON_BG : C_PILL_OF_BG);
@@ -684,34 +870,36 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
             } else if (opt->type == NES_OPT_ENUM) {
                 int idx = opt_value_to_index(opt, val);
                 const char *choice = opt->choices ? opt->choices[idx] : "?";
-                SDL_Rect dr = { ctrl_x, rr.y, 2 * ch, rr.h };
-                SDL_Rect ir = { rr.x + rr.w - 2 * ch, rr.y, 2 * ch, rr.h };
+                int arr_w = 2 * ch;
+                SDL_Rect dr = { ctrl_x, rr.y, arr_w, rr.h };
+                SDL_Rect ir = { rr.x + rr.w - arr_w, rr.y, arr_w, rr.h };
                 lay->dec_rects[drawn] = dr;
                 lay->inc_rects[drawn] = ir;
-                draw_str(r, dr.x + (dr.w - ch) / 2, ty, "<", sc, sel ? C_ACCENT : C_TEXT_DIM);
-                draw_str(r, ir.x + (ir.w - ch) / 2, ty, ">", sc, sel ? C_ACCENT : C_TEXT_DIM);
+                draw_str(r, dr.x + (dr.w - text_w("<", sc)) / 2, ty, "<", sc, sel ? C_ACCENT : C_TEXT_DIM);
+                draw_str(r, ir.x + (ir.w - text_w(">", sc)) / 2, ty, ">", sc, sel ? C_ACCENT : C_TEXT_DIM);
                 int mid_x = dr.x + dr.w;
                 int mid_w = ir.x - mid_x;
                 char cbuf[32];
-                format_clipped(cbuf, sizeof(cbuf), choice, mid_w / ch);
+                format_clipped_px(cbuf, sizeof(cbuf), choice, mid_w - sc * 2, sc);
                 int cw = text_w(cbuf, sc);
                 draw_str(r, mid_x + (mid_w - cw) / 2, ty, cbuf, sc,
                          enabled ? C_TEXT : C_TEXT_MUTED);
             } else if (opt->type == NES_OPT_INT) {
-                SDL_Rect dr = { ctrl_x, rr.y, 2 * ch, rr.h };
-                SDL_Rect ir = { rr.x + rr.w - 2 * ch, rr.y, 2 * ch, rr.h };
+                int arr_w = 2 * ch;
+                SDL_Rect dr = { ctrl_x, rr.y, arr_w, rr.h };
+                SDL_Rect ir = { rr.x + rr.w - arr_w, rr.y, arr_w, rr.h };
                 lay->dec_rects[drawn] = dr;
                 lay->inc_rects[drawn] = ir;
-                draw_str(r, dr.x + (dr.w - ch) / 2, ty, "<", sc, sel ? C_ACCENT : C_TEXT_DIM);
-                draw_str(r, ir.x + (ir.w - ch) / 2, ty, ">", sc, sel ? C_ACCENT : C_TEXT_DIM);
+                draw_str(r, dr.x + (dr.w - text_w("<", sc)) / 2, ty, "<", sc, sel ? C_ACCENT : C_TEXT_DIM);
+                draw_str(r, ir.x + (ir.w - text_w(">", sc)) / 2, ty, ">", sc, sel ? C_ACCENT : C_TEXT_DIM);
 
                 char vbuf[24];
                 snprintf(vbuf, sizeof(vbuf), "%d%s", val, opt->suffix ? opt->suffix : "");
                 int vw = text_w(vbuf, sc);
-                int val_area_w = 5 * ch;
+                int val_area_w = text_w("100%", sc) + sc * 2;
                 int track_x = dr.x + dr.w + sc;
                 int track_w = ir.x - val_area_w - track_x - sc * 2;
-                if (track_w > 2 * ch) {
+                if (track_w > ch) {
                     int track_h = ch / 2;
                     if (track_h < 4) track_h = 4;
                     SDL_Rect trk = { track_x, rr.y + (rr.h - track_h) / 2, track_w, track_h };
@@ -745,22 +933,37 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
         draw_rect_fill(r, &sb_thumb, C_ACCENT);
     }
 
-    /* Footer: help text + controls legend */
+    /* Footer: wrapped help text + highlighted restart notice or controls legend */
     SDL_Rect fdiv = { lay->panel.x + 1, foot_y, lay->panel.w - 2, 1 };
     draw_rect_fill(r, &fdiv, C_DIVIDER);
 
-    char help_buf[96];
-    int max_fc = (lay->panel.w - pad_x * 2) / ch;
-    format_clipped(help_buf, sizeof(help_buf), footer_help, max_fc);
-    draw_str(r, lay->panel.x + pad_x, foot_y + 3 * sc, help_buf, sc, C_TEXT_DIM);
+    int max_fpx = lay->panel.w - pad_x * 2;
+    char hl1[128], hl2[128];
+    wrap_two_lines(footer_help, max_fpx, sc, hl1, sizeof(hl1), hl2, sizeof(hl2));
+    draw_str(r, lay->panel.x + pad_x, foot_y + 3 * sc, hl1, sc, C_TEXT_DIM);
+    if (hl2[0]) {
+        draw_str(r, lay->panel.x + pad_x, foot_y + 3 * sc + ch + 2 * sc, hl2, sc, C_TEXT_DIM);
+    }
 
-    const char *legend = any_restart_on_tab
-        ? "* Restart to apply  |  Q/E or LB/RB Tabs  |  Esc/B Back"
-        : "Arrows/Stick Move  |  Enter/A Select  |  Q/E LB/RB Tabs  |  Esc/B Back";
-    char leg_buf[96];
-    format_clipped(leg_buf, sizeof(leg_buf), legend, max_fc);
-    draw_str(r, lay->panel.x + pad_x, foot_y + 3 * sc + ch + 4 * sc,
-             leg_buf, sc, C_TEXT_MUTED);
+    int leg_y = foot_y + foot_h - ch - 4 * sc;
+    if (pending_restart) {
+        SDL_Rect rbar = { lay->panel.x + pad_x / 2, leg_y - 2 * sc,
+                          lay->panel.w - pad_x, ch + 4 * sc };
+        draw_rect_fill(r, &rbar, C_WARN_BG);
+        draw_rect_outline(r, &rbar, C_WARN);
+        const char *rmsg = "* Restart game to apply marked changes";
+        char rbuf[96];
+        format_clipped_px(rbuf, sizeof(rbuf), rmsg, max_fpx, sc);
+        int rw = text_w(rbuf, sc);
+        draw_str(r, lay->panel.x + (lay->panel.w - rw) / 2, leg_y, rbuf, sc, C_WARN);
+    } else {
+        const char *legend = (st->cur_tab == NES_OVERLAY_TAB_MAIN)
+            ? "Arrows/Stick Move  |  Enter/A Select  |  Q/E LB/RB Tabs  |  Esc/B Back"
+            : "Enter/A Edit  |  R/Y/RMB Reset  |  Q/E LB/RB Tabs  |  Esc/B Back";
+        char leg_buf[128];
+        format_clipped_px(leg_buf, sizeof(leg_buf), legend, max_fpx, sc);
+        draw_str(r, lay->panel.x + pad_x, leg_y, leg_buf, sc, C_TEXT_MUTED);
+    }
 }
 
 /* ---- Actions ---- */
@@ -865,9 +1068,23 @@ static void handle_mouse_move(OverlayState *st, const OverlayLayout *lay,
 static OverlayResult handle_mouse_down(OverlayState *st, const OverlayLayout *lay,
                                        SDL_Window *win, SDL_Renderer *r,
                                        int wx, int wy, Uint8 button, int *should_close) {
-    if (button != SDL_BUTTON_LEFT) return OVERLAY_RESULT_RESUME;
     int px = 0, py = 0;
     window_to_output_px(win, r, wx, wy, &px, &py);
+
+    if (button == SDL_BUTTON_RIGHT) {
+        if (st->cur_tab != NES_OVERLAY_TAB_MAIN) {
+            for (int i = 0; i < lay->row_visible_count; i++) {
+                if (!pt_in(px, py, &lay->row_rects[i])) continue;
+                int abs_idx = lay->first_row_index + i;
+                st->cur_row = abs_idx;
+                opt_reset_to_default(st, st->opts[st->cur_tab][abs_idx]);
+                break;
+            }
+        }
+        return OVERLAY_RESULT_RESUME;
+    }
+
+    if (button != SDL_BUTTON_LEFT) return OVERLAY_RESULT_RESUME;
 
     for (int t = 0; t < NES_OVERLAY_TAB_COUNT; t++) {
         if (st->tab_present[t] && pt_in(px, py, &lay->tab_rects[t])) {
@@ -919,6 +1136,7 @@ OverlayResult overlay_menu_run(const OverlayContext *ctx) {
     st.dragging_row = -1;
     st.hover_tab = -1;
     st.hover_row = -1;
+    config_set_defaults(&st.defaults);
     collect_options(&st);
 
     OverlayLayout lay;
@@ -1002,6 +1220,9 @@ OverlayResult overlay_menu_run(const OverlayContext *ctx) {
                         switch_tab(&st, 1);
                     } else if (sym == SDLK_TAB && !ev.key.repeat) {
                         switch_tab(&st, (mod & KMOD_SHIFT) ? -1 : 1);
+                    } else if ((sym == SDLK_r || sym == SDLK_BACKSPACE || sym == SDLK_DELETE) &&
+                               !ev.key.repeat && st.cur_tab != NES_OVERLAY_TAB_MAIN) {
+                        opt_reset_to_default(&st, st.opts[st.cur_tab][st.cur_row]);
                     }
                     dirty = 1;
                 } else if (ev.type == SDL_CONTROLLERBUTTONDOWN) {
@@ -1012,6 +1233,8 @@ OverlayResult overlay_menu_run(const OverlayContext *ctx) {
                         handle_back(&st, &should_close);
                     } else if (btn == SDL_CONTROLLER_BUTTON_A) {
                         result = activate_row(&st, &should_close);
+                    } else if (btn == SDL_CONTROLLER_BUTTON_Y && st.cur_tab != NES_OVERLAY_TAB_MAIN) {
+                        opt_reset_to_default(&st, st.opts[st.cur_tab][st.cur_row]);
                     } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_UP) {
                         move_row(&st, -1);
                     } else if (btn == SDL_CONTROLLER_BUTTON_DPAD_DOWN) {
