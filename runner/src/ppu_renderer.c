@@ -391,6 +391,15 @@ const uint32_t *ppu_renderer_get_bg_color_snapshot(int *out_width) {
     return s_bg_color_snapshot;
 }
 
+void ppu_renderer_set_bg_pixel_snapshot(int framebuffer_x, int y,
+                                        uint32_t color, int opaque) {
+    if (y < 0 || y >= 240 || framebuffer_x < 0 || framebuffer_x >= s_bg_opaque_width)
+        return;
+    size_t idx = (size_t)y * (size_t)s_bg_opaque_width + (size_t)framebuffer_x;
+    if (s_bg_opaque_snapshot) s_bg_opaque_snapshot[idx] = opaque ? 1u : 0u;
+    if (s_bg_color_snapshot)  s_bg_color_snapshot[idx] = color;
+}
+
 void ppu_renderer_set_background_opaque_frame(const uint8_t *pixels,
                                               int width, int height) {
     if (!pixels || height != 240 || !prepare_bg_opaque_snapshot(width))

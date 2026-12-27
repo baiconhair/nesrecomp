@@ -398,6 +398,8 @@ void ppu_renderer_draw_sprites_wide(uint32_t *out, int out_w, int native_x0,
 int ppu_renderer_background_opaque(int framebuffer_x, int y);
 const uint8_t  *ppu_renderer_get_bg_opaque_snapshot(int *out_width);
 const uint32_t *ppu_renderer_get_bg_color_snapshot(int *out_width);
+void ppu_renderer_set_bg_pixel_snapshot(int framebuffer_x, int y,
+                                        uint32_t color, int opaque);
 
 /* Publish a completed renderer's exact background-opacity frame. The input is
  * copied, so incremental renderers may immediately reuse their back buffer.
