@@ -3178,7 +3178,7 @@ smoke_skip_input:
                 s_overlay_hint_checked = 1;
                 if (!headless_run_active() && !s_benchmark_sdl && !g_nes_config.overlay_hint_shown) {
                     g_nes_config.overlay_hint_shown = 1;
-                    osd_toast_show("Press Esc / Guide: Menu", 5000);
+                    osd_toast_show("Press Esc for Menu", 5000);
                     CONFIG_SAVE_INT_FIELD(overlay_hint_shown, 1, config_path());
                 }
             }
