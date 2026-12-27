@@ -164,6 +164,8 @@ static int       s_has_persisted_config = 0;
 
 void config_load(const char *path) {
     config_set_defaults(&g_nes_config);
+    s_persisted_config = g_nes_config;
+    s_has_persisted_config = 1;
     FILE *f = fopen(path, "r");
     if (!f) return;
     char line[256];
