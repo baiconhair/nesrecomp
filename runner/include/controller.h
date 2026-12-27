@@ -20,6 +20,10 @@ void controller_init(void);
 /* Feed SDL events here so device add/remove (hotplug) is handled. */
 void controller_handle_event(const SDL_Event *ev);
 
+/* Re-evaluate logical-seat -> physical-pad routing after g_nes_config.player_src
+ * changes at runtime (e.g. from the in-game overlay). */
+void controller_refresh_seats(void);
+
 /* Return the NES controller byte for a one-based logical seat, or 0
  * if no pad is assigned to that player. Bit layout matches keybinds_read_player:
  * A=0x80 B=0x40 SELECT=0x20 START=0x10 UP=0x08 DOWN=0x04 LEFT=0x02 RIGHT=0x01. */

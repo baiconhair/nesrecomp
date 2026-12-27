@@ -32,7 +32,7 @@ static void assign_seats(void) {
     }
     int used[MAX_PADS]={0};
     for (int p=0;p<MAX_PADS;++p) {
-        if (s_route[p]>=0 && s_pads[s_route[p]]) used[s_route[p]]=1;
+        if (s_route[p]>=0 && s_pads[s_route[p]] && (g_nes_config.player_src[p] & 2)) used[s_route[p]]=1;
         else s_route[p]=-1;
     }
     for (int pass=0;pass<3;++pass) for (int p=0;p<MAX_PADS;++p) {
@@ -120,6 +120,10 @@ void controller_handle_event(const SDL_Event *ev) {
         close_instance(ev->cdevice.which);
 }
 
+void controller_refresh_seats(void) {
+    if (s_initialized) assign_seats();
+}
+
 uint8_t controller_read_player(int player) {
     if (player<1 || player>MAX_PADS) return 0;
     int slot = s_route[player-1];
@@ -143,13 +147,10 @@ uint8_t controller_read_player(int player) {
 
     /* Left analog stick also drives the d-pad (configurable). */
     if (gb->analog_dpad) {
-        int dz = gb->deadzone;
-        if (NESRECOMP_INPUT_SEATS > 2) {
-            int percent = g_nes_config.deadzone[player-1];
-            if (percent < 0) percent = 0;
-            if (percent > 100) percent = 100;
-            dz = percent * 32767 / 100;
-        }
+        int percent = g_nes_config.deadzone[player - 1];
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+        int dz = percent * 32767 / 100;
         int ax = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX);
         int ay = SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY);
         if (ax < -dz) b |= 0x02;  /* left  */
