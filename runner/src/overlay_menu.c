@@ -16,6 +16,7 @@ OverlayResult overlay_menu_run(const OverlayContext *ctx) {
 
 #include "config.h"
 #include "game_extras.h"
+#include "keybinds.h"
 #include "logical_input.h"
 #include "nes_runtime.h"
 #include "nes_video.h"
@@ -47,6 +48,8 @@ static const SDL_Color C_PILL_OF_BG = {  40,  46,  64, 255 };
 static const SDL_Color C_PILL_OF_BD = {  76,  88, 114, 255 };
 
 static const SDL_Color C_WARN_BG    = {  62,  46,  14, 230 };
+static const SDL_Color C_KEY_BG     = {  34,  40,  60, 255 };
+static const SDL_Color C_KEY_BORDER = {  92, 108, 148, 200 };
 
 /* ---- Declarative Engine Options ---- */
 static const char *const s_aspect_choices[] = { "Stock", "16:9", "21:9", "32:9", "Fit" };
@@ -398,6 +401,18 @@ static void opt_reset_to_default(OverlayState *st, const NesOverlayOption *opt) 
     opt_apply_and_persist(opt, def_val);
     snprintf(msg, sizeof(msg), "Reset: %s", opt->label ? opt->label : opt->key);
     set_status(st, msg, 2200);
+}
+
+static int opt_hotkey_label(const NesOverlayOption *opt, char *out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    out[0] = '\0';
+    if (!opt || !opt->key) return 0;
+    if (keybinds_hotkey_format_by_key(opt->key, out, out_len)) return 1;
+    if (strcmp(opt->key, "fullscreen") == 0) {
+        snprintf(out, out_len, "Alt+Enter");
+        return 1;
+    }
+    return 0;
 }
 
 static int tab_item_count(const OverlayState *st, int tab) {
@@ -841,18 +856,36 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
             int modified = !opt_is_default(st, opt);
             if (sel) footer_help = opt->help ? opt->help : "";
 
+            char hk_buf[48];
+            int has_hk = opt_hotkey_label(opt, hk_buf, sizeof(hk_buf));
+            int badge_w = restart ? (ch + sc * 4) : (modified ? sc * 6 : 0);
+            int hk_pill_w = has_hk ? (text_w(hk_buf, sc) + sc * 6) : 0;
+            int hk_reserve = has_hk ? (hk_pill_w + sc * 4) : 0;
+
             int label_area_w = rr.w - ctrl_zone_w - pad_x;
-            int max_lbl_px = label_area_w - (restart ? (ch + sc * 4) : (modified ? sc * 6 : 0));
+            int max_lbl_px = label_area_w - badge_w - hk_reserve;
             char lbl[64];
             format_clipped_px(lbl, sizeof(lbl), opt->label, max_lbl_px, sc);
             draw_str(r, lx, ty, lbl, sc, enabled ? C_TEXT : C_TEXT_MUTED);
             int after_lbl_x = lx + text_w(lbl, sc) + sc * 3;
             if (restart) {
                 draw_str(r, after_lbl_x, ty, "*", sc, C_WARN);
+                after_lbl_x += text_w("*", sc) + sc * 3;
             } else if (modified) {
                 int ds = sc >= 2 ? sc * 2 : 2;
                 SDL_Rect dot = { after_lbl_x, rr.y + (rr.h - ds) / 2, ds, ds };
                 draw_rect_fill(r, &dot, C_ACCENT);
+                after_lbl_x += ds + sc * 3;
+            }
+            if (has_hk) {
+                int kp_h = ch + sc * 2;
+                if (kp_h > rr.h - sc * 2) kp_h = rr.h - sc * 2;
+                SDL_Rect kp = { after_lbl_x + sc, rr.y + (rr.h - kp_h) / 2, hk_pill_w, kp_h };
+                draw_rect_fill(r, &kp, C_KEY_BG);
+                draw_rect_outline(r, &kp, sel ? C_ACCENT : C_KEY_BORDER);
+                int kw = text_w(hk_buf, sc);
+                draw_str(r, kp.x + (kp.w - kw) / 2, kp.y + (kp.h - ch) / 2,
+                         hk_buf, sc, sel ? C_TEXT : C_TEXT_DIM);
             }
 
             int val = opt_get_int(opt);
