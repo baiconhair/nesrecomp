@@ -3170,6 +3170,13 @@ smoke_skip_input:
         if (s_startup_first_frame) {
             startup_timing_mark("first_frame_presented");
             s_startup_first_frame = 0;
+#if !defined(__ANDROID__) && (!defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS)
+            if (!headless_run_active() && !s_benchmark_sdl && !g_nes_config.overlay_hint_shown) {
+                g_nes_config.overlay_hint_shown = 1;
+                osd_toast_show("Press Esc / Guide: Menu", 5000);
+                CONFIG_SAVE_INT_FIELD(overlay_hint_shown, 1, config_path());
+            }
+#endif
         }
     }
 
