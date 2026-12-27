@@ -1570,6 +1570,24 @@ void ppu_render_frame(uint32_t *framebuf) {
         return;
 }
 
+int ppu_renderer_run_custom_preview(uint32_t *framebuf) {
+    if (!framebuf || !ppu_renderer_custom_render_active()) return 0;
+    int left_end = g_widescreen_left;
+    if (left_end < 0) left_end = 0;
+    if (left_end > g_render_width) left_end = g_render_width;
+    int right_start = g_widescreen_left + 256;
+    if (right_start < left_end) right_start = left_end;
+    if (right_start > g_render_width) right_start = g_render_width;
+    int right_w = g_render_width - right_start;
+    for (int sy = 0; sy < 240; sy++) {
+        uint32_t *row = framebuf + (size_t)sy * g_render_width;
+        if (left_end > 0) fill_u32_span(row, left_end, 0xFF000000u);
+        if (right_w > 0)  fill_u32_span(row + right_start, right_w, 0xFF000000u);
+    }
+    return s_custom_render_fn(framebuf, g_render_width, 240, g_widescreen_left,
+                              framebuf + g_widescreen_left, s_custom_render_user);
+}
+
 void ppu_simulate_frame_minimal(void) {
     g_render_irq_fired = 0;
     g_render_irq_scanline = -1;

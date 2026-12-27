@@ -198,44 +198,54 @@ static int savestate_write_undo_backup(const uint8_t *buf, size_t len) {
     return 1;
 }
 
-static int savestate_load_slot_safe(int slot, int is_hotkey) {
+static int savestate_load_slot_safe(int slot, int record_sync, int show_fail_osd) {
     char path[1100];
     char msg[96];
     savestate_slot_path(slot, path, sizeof(path));
 
     FILE *f = fopen(path, "rb");
     if (!f) {
-        snprintf(msg, sizeof(msg), "Slot %d is empty", slot);
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), "Slot %d is empty", slot);
+            osd_toast_show(msg, 3000);
+        }
         fprintf(stderr, "[SaveState] Cannot open: %s\n", path);
         return 0;
     }
     if (fseek(f, 0, SEEK_END) != 0) {
         fclose(f);
-        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+            osd_toast_show(msg, 3000);
+        }
         return 0;
     }
     long fsz = ftell(f);
     if (fsz <= 0 || fsz > SAVESTATE_MAX_FILE_BYTES || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
-        snprintf(msg, sizeof(msg), fsz <= 0 ? "Slot %d is empty" : "Load failed (Slot %d)", slot);
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), fsz <= 0 ? "Slot %d is empty" : "Load failed (Slot %d)", slot);
+            osd_toast_show(msg, 3000);
+        }
         return 0;
     }
     size_t load_size = (size_t)fsz;
     uint8_t *load_buf = (uint8_t *)malloc(load_size);
     if (!load_buf) {
         fclose(f);
-        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+            osd_toast_show(msg, 3000);
+        }
         return 0;
     }
     if (fread(load_buf, 1, load_size, f) != load_size) {
         fclose(f);
         free(load_buf);
-        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+            osd_toast_show(msg, 3000);
+        }
         fprintf(stderr, "[SaveState] Truncated data in %s\n", path);
         return 0;
     }
@@ -257,8 +267,10 @@ static int savestate_load_slot_safe(int slot, int is_hotkey) {
     if (!pre_buf || !pre_len) {
         free(pre_buf);
         free(load_buf);
-        snprintf(msg, sizeof(msg), "Load failed (backup error)");
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), "Load failed (backup error)");
+            osd_toast_show(msg, 3000);
+        }
         fprintf(stderr, "[SaveState] Aborting load of %s: failed to snapshot current state\n", path);
         return 0;
     }
@@ -271,8 +283,10 @@ static int savestate_load_slot_safe(int slot, int is_hotkey) {
     free(load_buf);
     if (!ok) {
         free(pre_buf);
-        snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
-        osd_toast_show(msg, 3000);
+        if (show_fail_osd) {
+            snprintf(msg, sizeof(msg), "Load failed (Slot %d)", slot);
+            osd_toast_show(msg, 3000);
+        }
         fprintf(stderr, "[SaveState] Load of %s rejected\n", path);
         return 0;
     }
@@ -298,7 +312,7 @@ static int savestate_load_slot_safe(int slot, int is_hotkey) {
     printf("[SaveState] Loaded from %s (frame %llu)\n", path,
            (unsigned long long)g_frame_count);
 
-    if (is_hotkey) {
+    if (record_sync) {
         record_loadstate(load_frame, path);
         record_sync_frame(g_frame_count); /* restored frame baseline */
     }
@@ -774,6 +788,15 @@ static int                  s_cached_log_w          = 0;
 static int                  s_cached_log_h          = 0;
 static int                  s_cached_int_scale      = 0;
 static PillarboxRect        s_cached_game_rect      = { 0, 0, 0, 0 };
+static int                  s_overlay_bg_upload_dirty    = 1;
+static int                  s_has_presented_once         = 0;
+static int                  s_last_present_h             = 240;
+static int                  s_last_src_y                 = 0;
+static int                  s_pending_window_scale_apply = 0;
+static uint8_t              s_post_overlay_btn_mask[4]   = { 0, 0, 0, 0 };
+#if !defined(__ANDROID__) && (!defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS)
+static uint32_t             s_overlay_center_snap[256 * 240];
+#endif
 
 #if !defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS
 static SDL_Rect            *s_bezel_strips          = NULL;
@@ -1005,6 +1028,19 @@ static int present_logical_width(int render_w, int vis_h) {
     return render_w;
 }
 
+static void runner_sync_logical_presentation(int log_w, int log_h) {
+    s_border_logical_active = 0;
+    border_invalidate_geometry();
+    s_overlay_bg_upload_dirty = 1;
+    if (!s_renderer) return;
+    int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+    SDL_RenderSetLogicalSize(s_renderer, log_w, log_h);
+    SDL_RenderSetIntegerScale(s_renderer,
+        (g_nes_config.integer_scale && !hd_active) ? SDL_TRUE : SDL_FALSE);
+    s_last_logical_w = log_w;
+    s_last_logical_h = log_h;
+}
+
 static int video_apply_pending(void) {
     int left, right;
     if (!nes_video_take_pending(&left, &right)) return 0;
@@ -1032,9 +1068,9 @@ static int video_apply_pending(void) {
             SDL_DestroyTexture(s_hd_texture);
             s_hd_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
                                              SDL_TEXTUREACCESS_STREAMING, hw, hh);
-            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
-            s_last_logical_w = log_w * s_hd_scale;
-            s_last_logical_h = vis_h * s_hd_scale;
+            int hd_active = !ppu_renderer_custom_render_active();
+            runner_sync_logical_presentation(hd_active ? log_w * s_hd_scale : log_w,
+                                             hd_active ? vis_h * s_hd_scale : vis_h);
         } else {
             /* Pack side channel could not follow: drop to native output. */
             if (nb) s_hd_buf = nb;
@@ -1042,20 +1078,14 @@ static int video_apply_pending(void) {
             SDL_DestroyTexture(s_hd_texture); s_hd_texture = NULL;
             hdpack_unload();
             s_hd_scale = 1;
-            SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
-            s_last_logical_w = log_w;
-            s_last_logical_h = vis_h;
+            runner_sync_logical_presentation(log_w, vis_h);
         }
     } else {
-        SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
-        s_last_logical_w = log_w;
-        s_last_logical_h = vis_h;
+        runner_sync_logical_presentation(log_w, vis_h);
     }
     printf("[Video] render width %d (%dL + 256 + %dR), aspect %s\n",
            g_render_width, g_widescreen_left, g_widescreen_right,
            nes_video_aspect_name(nes_video_aspect_mode()));
-    s_border_logical_active = 0;
-    border_invalidate_geometry();
     return 1;
 }
 
@@ -1812,27 +1842,44 @@ int __attribute__((weak)) game_get_max_players(void) {
     return 0;
 }
 
-static void present_frame_to_renderer(int draw_osd, int do_present) {
+void __attribute__((weak)) game_on_overlay_closed(void) {
+}
+
+static void present_frame_to_renderer(int draw_osd, int do_present, int reupload) {
     if (!s_renderer) return;
-    /* Present-time palette swap (opt-in, default Raw = passthrough). Raw
-     * presents the raw framebuffer untouched => byte-identical to canon. */
-    const uint32_t *present = s_framebuf;
-    if (!color_lut_is_passthrough()) {
-        color_lut_apply(s_framebuf, s_present_buf, g_render_width, 240);
-        present = s_present_buf;
+    int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+    const int border_style = g_nes_config.pillarbox_border;
+    if (!s_has_presented_once || (!hd_active && !s_texture) ||
+        (border_style != PILLARBOX_BORDER_OFF &&
+         (!s_border_rect_valid || (s_cached_game_rect.x > 0 && !s_border_state.initialized)))) {
+        reupload = 1;
     }
 
-    int src_y = 0;
-    int present_h = 240;
-    if (s_zoom_buf && game_compose_zoom_frame(present, s_zoom_buf, g_render_width, &present_h)) {
-        present = s_zoom_buf;
-    } else {
-        src_y = present_overscan_y_offset();
-        present_h = present_visible_height();
+    const uint32_t *present = NULL;
+    int src_y = s_last_src_y;
+    int present_h = s_last_present_h;
+    if (reupload) {
+        /* Present-time palette swap (opt-in, default Raw = passthrough). Raw
+         * presents the raw framebuffer untouched => byte-identical to canon. */
+        present = s_framebuf;
+        if (!color_lut_is_passthrough()) {
+            color_lut_apply(s_framebuf, s_present_buf, g_render_width, 240);
+            present = s_present_buf;
+        }
+
+        src_y = 0;
+        present_h = 240;
+        if (s_zoom_buf && game_compose_zoom_frame(present, s_zoom_buf, g_render_width, &present_h)) {
+            present = s_zoom_buf;
+        } else {
+            src_y = present_overscan_y_offset();
+            present_h = present_visible_height();
+        }
+        s_last_src_y = src_y;
+        s_last_present_h = present_h;
     }
 
     int present_w = present_logical_width(g_render_width, present_h);
-    int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
     int target_log_w = hd_active ? present_w * s_hd_scale : present_w;
     int target_log_h = hd_active ? present_h * s_hd_scale : present_h;
     if (target_log_w != s_last_logical_w || target_log_h != s_last_logical_h) {
@@ -1854,32 +1901,46 @@ static void present_frame_to_renderer(int draw_osd, int do_present) {
         game_src_rect.w = g_render_width * s_hd_scale;
         game_src_rect.h = present_h * s_hd_scale;
         game_src_ptr = &game_src_rect;
-        hdpack_upscale(present, g_render_width, s_hd_buf);
-        SDL_UpdateTexture(s_hd_texture, NULL, s_hd_buf, g_render_width * s_hd_scale * 4);
+        if (reupload) {
+            hdpack_upscale(present, g_render_width, s_hd_buf);
+            SDL_UpdateTexture(s_hd_texture, NULL, s_hd_buf, g_render_width * s_hd_scale * 4);
+        }
         game_tex = s_hd_texture;
     } else {
-        if (present_h > s_tex_h) {
-            SDL_DestroyTexture(s_texture);
-            s_tex_h = present_h;
-            s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
-                                          SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
-            if (s_texture) {
-                SDL_SetTextureScaleMode(s_texture,
-                    g_nes_config.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+        if (reupload) {
+            if (present_h > s_tex_h) {
+                SDL_DestroyTexture(s_texture);
+                s_tex_h = present_h;
+                s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
+                                              SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
+                if (s_texture) {
+                    SDL_SetTextureScaleMode(s_texture,
+                        g_nes_config.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+                }
             }
-        }
-        const uint32_t *vis_ptr = present + (size_t)src_y * g_render_width;
-        if (present_h == s_tex_h) {
-            /* Full-texture upload/copy avoids bilinear edge bleed on overscan rows. */
-            SDL_UpdateTexture(s_texture, NULL, vis_ptr, g_render_width * 4);
-            game_src_ptr = NULL;
+            const uint32_t *vis_ptr = present + (size_t)src_y * g_render_width;
+            if (present_h == s_tex_h) {
+                /* Full-texture upload/copy avoids bilinear edge bleed on overscan rows. */
+                SDL_UpdateTexture(s_texture, NULL, vis_ptr, g_render_width * 4);
+                game_src_ptr = NULL;
+            } else {
+                game_src_rect.x = 0;
+                game_src_rect.y = 0;
+                game_src_rect.w = g_render_width;
+                game_src_rect.h = present_h;
+                SDL_UpdateTexture(s_texture, &game_src_rect, vis_ptr, g_render_width * 4);
+                game_src_ptr = &game_src_rect;
+            }
         } else {
-            game_src_rect.x = 0;
-            game_src_rect.y = 0;
-            game_src_rect.w = g_render_width;
-            game_src_rect.h = present_h;
-            SDL_UpdateTexture(s_texture, &game_src_rect, vis_ptr, g_render_width * 4);
-            game_src_ptr = &game_src_rect;
+            if (present_h == s_tex_h) {
+                game_src_ptr = NULL;
+            } else {
+                game_src_rect.x = 0;
+                game_src_rect.y = 0;
+                game_src_rect.w = g_render_width;
+                game_src_rect.h = present_h;
+                game_src_ptr = &game_src_rect;
+            }
         }
         game_tex = s_texture;
     }
@@ -1887,7 +1948,6 @@ static void present_frame_to_renderer(int draw_osd, int do_present) {
     int use_border = 0;
     int out_w = 0, out_h = 0;
     PillarboxRect game_rect = { 0, 0, 0, 0 };
-    const int border_style = g_nes_config.pillarbox_border;
     const int use_int_scale = (g_nes_config.integer_scale && !hd_active) ? 1 : 0;
     if (border_style != PILLARBOX_BORDER_OFF) {
         if (!s_border_rect_valid ||
@@ -1917,19 +1977,21 @@ static void present_frame_to_renderer(int draw_osd, int do_present) {
 
     if (use_border) {
         SDL_Texture *btex = ensure_border_texture(s_renderer);
-        const uint32_t *vis_ptr = present + (size_t)src_y * g_render_width;
         if (!s_border_logical_active) {
             SDL_RenderSetIntegerScale(s_renderer, SDL_FALSE);
             SDL_RenderSetLogicalSize(s_renderer, 0, 0);
             s_border_logical_active = 1;
         }
         if (btex) {
-            if (pillarbox_border_render(&s_border_state, vis_ptr,
-                                        g_render_width, present_h,
-                                        border_style,
-                                        g_nes_config.border_intensity,
-                                        s_border_pixels)) {
-                SDL_UpdateTexture(btex, NULL, s_border_pixels, PILLARBOX_TEX_W * 4);
+            if (reupload && present) {
+                const uint32_t *vis_ptr = present + (size_t)src_y * g_render_width;
+                if (pillarbox_border_render(&s_border_state, vis_ptr,
+                                            g_render_width, present_h,
+                                            border_style,
+                                            g_nes_config.border_intensity,
+                                            s_border_pixels)) {
+                    SDL_UpdateTexture(btex, NULL, s_border_pixels, PILLARBOX_TEX_W * 4);
+                }
             }
             SDL_RenderCopy(s_renderer, btex, NULL, NULL);
         } else {
@@ -1969,23 +2031,43 @@ static void present_frame_to_renderer(int draw_osd, int do_present) {
     if (do_present) {
         SDL_RenderPresent(s_renderer);
     }
+    if (reupload) {
+        s_has_presented_once = 1;
+    }
 }
 
 static void overlay_present_background(void) {
+#if !defined(__ANDROID__) && (!defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS)
     if (video_apply_pending()) {
-        /* Re-render current PPU state at the new width without advancing
-         * CPU/IRQs so Aspect Ratio and CRT 4:3 updates preview live. */
-        extern int g_disable_render_irq;
-        int old_disable_render_irq = g_disable_render_irq;
-        g_disable_render_irq = 1;
-        if (g_dot_ppu_on)
-            ppu_dot_render_snapshot(s_framebuf);
-        else
-            ppu_render_frame(s_framebuf);
-        g_disable_render_irq = old_disable_render_irq;
-        game_post_render(s_framebuf);
+        /* Restore the 256x240 center captured on pause so MMC3 splits and
+         * pre-IRQ CHR state stay intact across repeated aspect changes. */
+        for (int sy = 0; sy < 240; sy++) {
+            memcpy(s_framebuf + (size_t)sy * g_render_width + g_widescreen_left,
+                   s_overlay_center_snap + (size_t)sy * 256u,
+                   256u * sizeof(uint32_t));
+        }
+        if (ppu_renderer_custom_render_active()) {
+            ppu_renderer_run_custom_preview(s_framebuf);
+        } else {
+            extern int g_render_irq_fired;
+            if (!g_render_irq_fired) {
+                extern int g_disable_render_irq;
+                int old_disable_render_irq = g_disable_render_irq;
+                g_disable_render_irq = 1;
+                if (g_dot_ppu_on)
+                    ppu_dot_render_snapshot(s_framebuf);
+                else
+                    ppu_render_frame(s_framebuf);
+                g_disable_render_irq = old_disable_render_irq;
+                game_post_render(s_framebuf);
+            }
+        }
+        s_overlay_bg_upload_dirty = 1;
     }
-    present_frame_to_renderer(0, 0);
+#endif
+    int need_upload = s_overlay_bg_upload_dirty;
+    s_overlay_bg_upload_dirty = 0;
+    present_frame_to_renderer(0, 0, need_upload);
 }
 
 static void overlay_event_passthrough(const SDL_Event *ev) {
@@ -1997,6 +2079,7 @@ static void overlay_event_passthrough(const SDL_Event *ev) {
         int out_w = 0, out_h = 0;
         SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
         border_invalidate_geometry();
+        s_overlay_bg_upload_dirty = 1;
         nes_video_on_window_resized(out_w, out_h);
     }
 }
@@ -2132,7 +2215,7 @@ void nes_vblank_callback(void) {
                     }
                     osd_toast_show(msg, 3000);
                 } else {
-                    savestate_load_slot_safe(slot, 1);
+                    savestate_load_slot_safe(slot, 1, 1);
                 }
             }
             if (ev.key.keysym.scancode == SDL_SCANCODE_Z &&
@@ -2166,31 +2249,33 @@ void nes_vblank_callback(void) {
          * so the hotkey respects the launcher's choice. SDL_WINDOW_FULLSCREEN_DESKTOP
          * contains the SDL_WINDOW_FULLSCREEN bit, so masking with plain
          * SDL_WINDOW_FULLSCREEN alone still detects EITHER mode. */
-        if (ev.type == SDL_KEYDOWN && s_window &&
-            ev.key.keysym.sym == SDLK_RETURN && (ev.key.keysym.mod & KMOD_ALT)) {
-            Uint32 is_fs = SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN;
-            Uint32 want = (g_nes_config.fullscreen == 2)
-                              ? SDL_WINDOW_FULLSCREEN
-                              : SDL_WINDOW_FULLSCREEN_DESKTOP;
-            SDL_SetWindowFullscreen(s_window, is_fs ? 0 : want);
-            border_invalidate_geometry();
+        if (ev.type == SDL_KEYDOWN && s_window && !ev.key.repeat &&
+            (ev.key.keysym.sym == SDLK_RETURN || ev.key.keysym.sym == SDLK_KP_ENTER) &&
+            (ev.key.keysym.mod & KMOD_ALT)) {
+            runner_toggle_fullscreen_hotkey();
         }
     }
 
 #if !defined(__ANDROID__) && (!defined(NESRECOMP_HEADLESS) || !NESRECOMP_HEADLESS)
     if (s_overlay_requested && s_window && s_renderer) {
         s_overlay_requested = 0;
+        int was_turbo = turbo_active();
         s_turbo_hotkey_held = 0;
         s_undo_hold_active = 0;
         g_controller1_buttons = 0;
         g_controller2_buttons = 0;
+        for (int sy = 0; sy < 240; sy++) {
+            memcpy(s_overlay_center_snap + (size_t)sy * 256u,
+                   s_framebuf + (size_t)sy * g_render_width + g_widescreen_left,
+                   256u * sizeof(uint32_t));
+        }
+        s_overlay_bg_upload_dirty = (!s_has_presented_once || was_turbo) ? 1 : 0;
         runner_pause_audio(1);
         OverlayContext ov_ctx = {
             s_window,
             s_renderer,
             overlay_present_background,
-            overlay_event_passthrough,
-            NULL
+            overlay_event_passthrough
         };
         OverlayResult ov_res = overlay_menu_run(&ov_ctx);
         if (ov_res == OVERLAY_RESULT_QUIT) {
@@ -2201,16 +2286,37 @@ void nes_vblank_callback(void) {
         }
         runner_pause_audio(0);
         s_pace_reset = 1;
-        /* Drain any stale key/button transitions generated while leaving menu. */
+        /* Drain any stale key/button transitions generated while leaving menu
+         * while preserving window/controller/game events. */
         SDL_Event drain;
         while (SDL_PollEvent(&drain)) {
-            controller_handle_event(&drain);
+            overlay_event_passthrough(&drain);
+#ifdef NESRECOMP_GAME_SDL_EVENT_HOOK
+            extern void NESRECOMP_GAME_SDL_EVENT_HOOK(const SDL_Event *event);
+            NESRECOMP_GAME_SDL_EVENT_HOOK(&drain);
+#endif
             if (drain.type == SDL_QUIT ||
                 (drain.type == SDL_WINDOWEVENT && drain.window.event == SDL_WINDOWEVENT_CLOSE)) {
                 save_ram_flush();
                 exit(0);
             }
         }
+        /* Latch currently held NES buttons so menu-closing keys/buttons
+         * (Enter/Start, A, B, Space) do not leak into gameplay on resume. */
+        {
+            const uint8_t *keys = SDL_GetKeyboardState(NULL);
+            int s1 = g_nes_config.player_src[0], s2 = g_nes_config.player_src[1];
+            s_post_overlay_btn_mask[0] = (uint8_t)(((s1 & 1) ? keybinds_read_player(keys, 1) : 0) |
+                                                   ((s1 & 2) ? controller_read_player(1) : 0));
+            s_post_overlay_btn_mask[1] = (uint8_t)(s2 == 2 ? controller_read_player(2)
+                                        : (NESRECOMP_INPUT_SEATS > 2 && s2 == 1 ? keybinds_read_player(keys, 2) : 0));
+            for (int p = 2; p < NESRECOMP_INPUT_SEATS; ++p) {
+                int src = g_nes_config.player_src[p];
+                s_post_overlay_btn_mask[p] = (uint8_t)(src == 1 ? keybinds_read_player(keys, p + 1)
+                                            : src == 2 ? controller_read_player(p + 1) : 0);
+            }
+        }
+        game_on_overlay_closed();
     }
 #endif
 
@@ -2265,6 +2371,8 @@ void nes_vblank_callback(void) {
         btn |= kirby_android_read_buttons();
         btn |= controller_read_player(1);
 #endif
+        s_post_overlay_btn_mask[0] &= btn;
+        btn &= (uint8_t)~s_post_overlay_btn_mask[0];
 
         /* Recording: capture combined input before script override */
         record_tick(g_frame_count, btn, turbo_active());
@@ -2278,10 +2386,14 @@ void nes_vblank_callback(void) {
         if (tcp_btn >= 0) btn = (uint8_t)tcp_btn;
 
         g_controller1_buttons = btn;
-        g_controller2_buttons = (uint8_t)(s2 == 2 ? controller_read_player(2) : (NESRECOMP_INPUT_SEATS > 2 && s2 == 1 ? keybinds_read_player(keys,2) : 0));
+        uint8_t btn2 = (uint8_t)(s2 == 2 ? controller_read_player(2) : (NESRECOMP_INPUT_SEATS > 2 && s2 == 1 ? keybinds_read_player(keys,2) : 0));
+        s_post_overlay_btn_mask[1] &= btn2;
+        g_controller2_buttons = (uint8_t)(btn2 & (uint8_t)~s_post_overlay_btn_mask[1]);
         for (int p=2; p<NESRECOMP_INPUT_SEATS; ++p) {
             int src = g_nes_config.player_src[p];
-            g_logical_input[p] = src==1 ? keybinds_read_player(keys,p+1) : src==2 ? controller_read_player(p+1) : 0;
+            uint8_t bp = (uint8_t)(src==1 ? keybinds_read_player(keys,p+1) : src==2 ? controller_read_player(p+1) : 0);
+            s_post_overlay_btn_mask[p] &= bp;
+            g_logical_input[p] = (uint8_t)(bp & (uint8_t)~s_post_overlay_btn_mask[p]);
         }
     }
 
@@ -3051,7 +3163,7 @@ smoke_skip_input:
     if (!s_rb_tick_replay && (!turbo_active() || (g_frame_count & 15) == 0)) {
         benchmark_phase_start = benchmark_measure_callback
             ? SDL_GetPerformanceCounter() : 0;
-        present_frame_to_renderer(1, 1);
+        present_frame_to_renderer(1, 1, 1);
         if (benchmark_measure_callback)
             s_benchmark_present_ticks +=
                 SDL_GetPerformanceCounter() - benchmark_phase_start;
@@ -3189,6 +3301,11 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     startup_timing_begin();
     startup_timing_mark("runner_enter");
     video_alloc_buffers();
+    overlay_menu_reset_session();
+    s_has_presented_once = 0;
+    s_overlay_bg_upload_dirty = 1;
+    s_pending_window_scale_apply = 0;
+    memset(s_post_overlay_btn_mask, 0, sizeof(s_post_overlay_btn_mask));
 
     /* Apply NESRECOMP_PALETTE env override before CLI parsing so precedence is
      * always CLI > env > config.ini for every nesrecomp game. */
@@ -3237,7 +3354,11 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     {
         int oc_pct = g_nes_config.no_slowdown ? g_nes_config.overclock_pct : 0;
         const char *oc_env = getenv("NESRECOMP_OVERCLOCK");
-        if (oc_env && *oc_env) oc_pct = atoi(oc_env);
+        if (oc_env && *oc_env) {
+            oc_pct = atoi(oc_env);
+            g_nes_config.no_slowdown = (oc_pct > 0) ? 1 : 0;
+            if (oc_pct > 0) g_nes_config.overclock_pct = oc_pct;
+        }
         runtime_set_overclock_pct(oc_pct);
         if (runtime_get_overclock_pct() > 0) {
             uint32_t bonus = (uint32_t)((uint64_t)29781 * (uint32_t)runtime_get_overclock_pct() / 100u);
@@ -3736,15 +3857,20 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 void runner_set_linear_filter(int linear) {
     g_nes_config.linear_filter = linear ? 1 : 0;
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, linear ? "linear" : "nearest");
+    SDL_ScaleMode mode = linear ? SDL_ScaleModeLinear : SDL_ScaleModeNearest;
     if (s_renderer && s_texture) {
         SDL_DestroyTexture(s_texture);
         s_tex_h = present_visible_height();
         s_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
                                       SDL_TEXTUREACCESS_STREAMING, g_render_width, s_tex_h);
         if (s_texture) {
-            SDL_SetTextureScaleMode(s_texture, linear ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
+            SDL_SetTextureScaleMode(s_texture, mode);
         }
     }
+    if (s_hd_texture) {
+        SDL_SetTextureScaleMode(s_hd_texture, mode);
+    }
+    s_overlay_bg_upload_dirty = 1;
 }
 
 void runner_set_crt_aspect(int enabled) {
@@ -3755,17 +3881,9 @@ void runner_set_crt_aspect(int enabled) {
     if (s_renderer) {
         int vis_h = present_visible_height();
         int log_w = present_logical_width(g_render_width, vis_h);
-        s_border_logical_active = 0;
-        border_invalidate_geometry();
-        if (s_hd_texture && hdpack_active()) {
-            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
-            s_last_logical_w = log_w * s_hd_scale;
-            s_last_logical_h = vis_h * s_hd_scale;
-        } else {
-            SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
-            s_last_logical_w = log_w;
-            s_last_logical_h = vis_h;
-        }
+        int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+        runner_sync_logical_presentation(hd_active ? log_w * s_hd_scale : log_w,
+                                         hd_active ? vis_h * s_hd_scale : vis_h);
     }
 }
 
@@ -3774,8 +3892,6 @@ void runner_set_overscan_crop(int enabled) {
     if (s_renderer) {
         int vis_h = present_visible_height();
         int log_w = present_logical_width(g_render_width, vis_h);
-        s_border_logical_active = 0;
-        border_invalidate_geometry();
         if (s_texture && s_tex_h != vis_h) {
             SDL_DestroyTexture(s_texture);
             s_tex_h = vis_h;
@@ -3786,15 +3902,9 @@ void runner_set_overscan_crop(int enabled) {
                     g_nes_config.linear_filter ? SDL_ScaleModeLinear : SDL_ScaleModeNearest);
             }
         }
-        if (s_hd_texture && hdpack_active()) {
-            SDL_RenderSetLogicalSize(s_renderer, log_w * s_hd_scale, vis_h * s_hd_scale);
-            s_last_logical_w = log_w * s_hd_scale;
-            s_last_logical_h = vis_h * s_hd_scale;
-        } else {
-            SDL_RenderSetLogicalSize(s_renderer, log_w, vis_h);
-            s_last_logical_w = log_w;
-            s_last_logical_h = vis_h;
-        }
+        int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+        runner_sync_logical_presentation(hd_active ? log_w * s_hd_scale : log_w,
+                                         hd_active ? vis_h * s_hd_scale : vis_h);
     }
 }
 
@@ -3802,6 +3912,7 @@ void runner_set_palette(int kind) {
     if (kind < 0 || kind > 2) kind = 0;
     g_nes_config.palette = kind;
     color_lut_set((NesPaletteKind)kind);
+    s_overlay_bg_upload_dirty = 1;
 }
 
 void runner_set_pillarbox_border(int style) {
@@ -3809,11 +3920,13 @@ void runner_set_pillarbox_border(int style) {
     if (g_nes_config.pillarbox_border != style) {
         g_nes_config.pillarbox_border = style;
         pillarbox_border_reset(&s_border_state);
+        s_overlay_bg_upload_dirty = 1;
     }
 }
 
 void runner_set_border_intensity(int pct) {
     g_nes_config.border_intensity = pillarbox_border_clamp_intensity(pct);
+    s_overlay_bg_upload_dirty = 1;
 }
 
 int runner_pillarbox_active(void) {
@@ -3839,6 +3952,7 @@ int runner_pillarbox_active(void) {
 
 void runner_set_aspect_mode(int mode) {
     nes_video_set_aspect_mode((NesAspectMode)mode);
+    s_overlay_bg_upload_dirty = 1;
     if (mode == NES_ASPECT_FIT && s_renderer) {
         int out_w = 0, out_h = 0;
         SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
@@ -3852,6 +3966,7 @@ int runner_get_aspect_mode(void) {
 
 void runner_set_zoom_mode(int mode) {
     nes_video_set_zoom_mode((NesZoomMode)mode);
+    s_overlay_bg_upload_dirty = 1;
     if (nes_video_aspect_mode() == NES_ASPECT_FIT && s_renderer) {
         int out_w = 0, out_h = 0;
         SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
@@ -3865,14 +3980,23 @@ int runner_get_zoom_mode(void) {
 
 void runner_set_integer_scale(int enabled) {
     g_nes_config.integer_scale = enabled ? 1 : 0;
-    s_border_logical_active = 0;
-    border_invalidate_geometry();
-    if (s_renderer) {
-        int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
-        SDL_RenderSetIntegerScale(s_renderer,
-            (g_nes_config.integer_scale && !hd_active) ? SDL_TRUE : SDL_FALSE);
-    }
+    int vis_h = present_visible_height();
+    int log_w = present_logical_width(g_render_width, vis_h);
+    int hd_active = (s_hd_texture && hdpack_active() && !ppu_renderer_custom_render_active());
+    runner_sync_logical_presentation(hd_active ? log_w * s_hd_scale : log_w,
+                                     hd_active ? vis_h * s_hd_scale : vis_h);
 }
+
+#ifndef __ANDROID__
+static void apply_window_scale_now(int scale) {
+    if (!s_window) return;
+    int vis_h = present_visible_height();
+    int log_w = present_logical_width(g_render_width, vis_h);
+    SDL_SetWindowSize(s_window, log_w * scale, vis_h * scale);
+    SDL_SetWindowPosition(s_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    s_pending_window_scale_apply = 0;
+}
+#endif
 
 void runner_set_fullscreen(int mode) {
     if (mode < 0) mode = 0;
@@ -3884,7 +4008,11 @@ void runner_set_fullscreen(int mode) {
                     : (mode == 1) ? SDL_WINDOW_FULLSCREEN_DESKTOP
                                   : 0;
         SDL_SetWindowFullscreen(s_window, want);
+        if (mode == 0 && s_pending_window_scale_apply) {
+            apply_window_scale_now(g_nes_config.window_scale);
+        }
         border_invalidate_geometry();
+        s_overlay_bg_upload_dirty = 1;
         if (s_renderer) {
             int out_w = 0, out_h = 0;
             SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
@@ -3894,21 +4022,44 @@ void runner_set_fullscreen(int mode) {
 #endif
 }
 
+void runner_toggle_fullscreen_hotkey(void) {
+#ifndef __ANDROID__
+    if (!s_window) return;
+    Uint32 is_fs = SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN;
+    Uint32 want = (g_nes_config.fullscreen == 2)
+                      ? SDL_WINDOW_FULLSCREEN
+                      : SDL_WINDOW_FULLSCREEN_DESKTOP;
+    SDL_SetWindowFullscreen(s_window, is_fs ? 0 : want);
+    if (is_fs && s_pending_window_scale_apply) {
+        apply_window_scale_now(g_nes_config.window_scale);
+    }
+    border_invalidate_geometry();
+    s_overlay_bg_upload_dirty = 1;
+    if (s_renderer) {
+        int out_w = 0, out_h = 0;
+        SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
+        nes_video_on_window_resized(out_w, out_h);
+    }
+#endif
+}
+
 void runner_set_window_scale(int scale) {
     if (scale < 1) scale = 1;
     if (scale > 8) scale = 8;
     g_nes_config.window_scale = scale;
 #ifndef __ANDROID__
-    if (s_window && !(SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN)) {
-        int vis_h = present_visible_height();
-        int log_w = present_logical_width(g_render_width, vis_h);
-        SDL_SetWindowSize(s_window, log_w * scale, vis_h * scale);
-        SDL_SetWindowPosition(s_window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
-        border_invalidate_geometry();
-        if (s_renderer) {
-            int out_w = 0, out_h = 0;
-            SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
-            nes_video_on_window_resized(out_w, out_h);
+    if (s_window) {
+        if (SDL_GetWindowFlags(s_window) & SDL_WINDOW_FULLSCREEN) {
+            s_pending_window_scale_apply = 1;
+        } else {
+            apply_window_scale_now(scale);
+            border_invalidate_geometry();
+            s_overlay_bg_upload_dirty = 1;
+            if (s_renderer) {
+                int out_w = 0, out_h = 0;
+                SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
+                nes_video_on_window_resized(out_w, out_h);
+            }
         }
     }
 #endif
@@ -3931,7 +4082,7 @@ int runner_savestate_save_slot(int slot) {
 }
 
 int runner_savestate_load_slot(int slot) {
-    return savestate_load_slot_safe(slot, 0);
+    return savestate_load_slot_safe(slot, 1, 0);
 }
 
 int runner_savestate_can_undo(void) {

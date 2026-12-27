@@ -361,6 +361,7 @@ typedef int (*NesCustomRenderFn)(uint32_t *out, int out_w, int out_h,
                                  void *user);
 int  ppu_renderer_set_custom_render(NesCustomRenderFn fn, void *user); /* 1 ok, 0 refused */
 int  ppu_renderer_custom_render_active(void);
+int  ppu_renderer_run_custom_preview(uint32_t *framebuf);
 const uint8_t *ppu_renderer_get_pre_irq_chr(void);
 
 typedef struct {
@@ -634,6 +635,7 @@ void runner_set_zoom_mode(int mode);
 int  runner_get_zoom_mode(void);
 void runner_set_integer_scale(int enabled);
 void runner_set_fullscreen(int mode);
+void runner_toggle_fullscreen_hotkey(void);
 void runner_set_window_scale(int scale);
 void runner_pause_audio(int pause_on);
 void runner_savestate_slot_path(int slot, char *out, size_t out_len);

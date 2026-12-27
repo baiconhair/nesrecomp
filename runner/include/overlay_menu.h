@@ -50,6 +50,7 @@ typedef struct NesOverlayOption {
     int                flags;        /* NES_OPT_FLAG_* */
     void             (*on_apply)(int new_val);   /* live apply callback (may be NULL) */
     int              (*is_enabled)(void);        /* optional dim/disable gate */
+    const char        *disabled_reason;          /* optional reason shown when is_enabled() == 0 */
 } NesOverlayOption;
 
 typedef enum {
@@ -62,8 +63,10 @@ typedef struct {
     SDL_Renderer *renderer;
     void        (*present_background)(void);
     void        (*on_event_passthrough)(const SDL_Event *ev);
-    void        (*on_before_present)(void);
 } OverlayContext;
+
+/* Reset session-scoped restart-dirty tracking (for in-process session relaunches). */
+void overlay_menu_reset_session(void);
 
 /* Enter the modal overlay loop. Returns OVERLAY_RESULT_QUIT if the user
  * confirmed Quit or closed the window, otherwise OVERLAY_RESULT_RESUME. */
