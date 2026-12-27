@@ -101,3 +101,9 @@ void game_on_cpu_boundary(uint16_t cpu_pc);
  * continue from the new PC without executing the original instruction. */
 extern int g_game_interp_pc_hook_enabled;
 int game_on_interp_pc(uint16_t *ipc_inout);
+
+/* Optional declarative in-game overlay menu options provided by the game.
+ * Returns a pointer to a static array and writes its length to *out_count,
+ * or NULL / 0 when the game has no custom overlay entries. */
+struct NesOverlayOption;
+const struct NesOverlayOption *game_get_overlay_options(int *out_count);

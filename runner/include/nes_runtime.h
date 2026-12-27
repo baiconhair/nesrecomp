@@ -4,6 +4,7 @@
  * Generated code includes this; runner implements it.
  */
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -621,6 +622,24 @@ void runner_osd_toast(const char *msg, uint32_t duration_ms);
 void runner_set_pillarbox_border(int style);
 void runner_set_border_intensity(int pct);
 int  runner_pillarbox_active(void);
+
+/* Live display/window, audio, savestate, and bitmap-font helpers. */
+void runner_set_linear_filter(int linear);
+void runner_set_crt_aspect(int enabled);
+void runner_set_overscan_crop(int enabled);
+void runner_set_palette(int kind);
+void runner_set_aspect_mode(int mode);
+int  runner_get_aspect_mode(void);
+void runner_set_zoom_mode(int mode);
+int  runner_get_zoom_mode(void);
+void runner_set_integer_scale(int enabled);
+void runner_set_fullscreen(int mode);
+void runner_set_window_scale(int scale);
+void runner_pause_audio(int pause_on);
+void runner_savestate_slot_path(int slot, char *out, size_t out_len);
+int  runner_savestate_save_slot(int slot);
+int  runner_savestate_load_slot(int slot);
+const uint8_t (*runner_get_font8(void))[8];
 
 /* Current switchable PRG bank (set by mapper_write) */
 extern int g_current_bank;
