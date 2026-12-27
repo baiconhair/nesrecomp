@@ -36,6 +36,7 @@ typedef struct {
 
     /* Launcher behaviour */
     int skip_launcher;    /* boot straight to the game; default 0 */
+    int overlay_hint_shown; /* 1 after first-launch overlay toast was shown */
 
     /* Netplay identity and matchmaking service. */
     char netplay_player_name[64];

@@ -78,7 +78,7 @@ NesConfig g_nes_config = {
     /*pillarbox_border*/ 0, /*border_intensity*/ 50,
     /*volume*/ 100, /*stereo_sfx*/ 0, /*stereo_sfx_width*/ 75,
     /*player_src*/ { 3, 2, 2, 2 }, /*deadzone*/ { 30, 30, 30, 30 },
-    /*skip_launcher*/ 0,
+    /*skip_launcher*/ 0, /*overlay_hint_shown*/ 0,
     /*netplay*/ "Player", "ws://netplay.technicallycomputers.ca:8765",
     /*hdpack_enabled*/ 1, /*hdpack_dir*/ "",  /* on by default; loads <exe>/hdpack if present */
     {{0}}, {-1, -1, -1, -1},
@@ -98,7 +98,7 @@ void config_set_defaults(NesConfig *c) {
         0, 50,
         100, 0, 75,
         { 3, 2, 2, 2 }, { 30, 30, 30, 30 },
-        0,
+        0, 0,
         "Player", "ws://netplay.technicallycomputers.ca:8765",
         1, "",
         {{0}}, {-1, -1, -1, -1},
@@ -229,6 +229,7 @@ void config_load(const char *path) {
         else if (!strcmp(key, "Player1Deadzone")) g_nes_config.deadzone[0] = clampi(val, 0, 100);
         else if (!strcmp(key, "Player2Deadzone")) g_nes_config.deadzone[1] = clampi(val, 0, 100);
         else if (!strcmp(key, "SkipLauncher"))  g_nes_config.skip_launcher = val ? 1 : 0;
+        else if (!strcmp(key, "OverlayHintShown")) g_nes_config.overlay_hint_shown = val ? 1 : 0;
         else if (!strcmp(key, "NetplayPlayerName"))
             snprintf(g_nes_config.netplay_player_name, sizeof(g_nes_config.netplay_player_name), "%s", valstr);
         else if (!strcmp(key, "NetplayLobbyUrl"))
@@ -331,6 +332,7 @@ static void config_write_struct(const char *path, const NesConfig *c) {
     }
     fprintf(f, "[Launcher]\n");
     fprintf(f, "SkipLauncher = %d\n",  c->skip_launcher);
+    fprintf(f, "OverlayHintShown = %d\n", c->overlay_hint_shown);
     fprintf(f, "NetplayPlayerName = %s\n", c->netplay_player_name);
     fprintf(f, "NetplayLobbyUrl = %s\n", c->netplay_lobby_url);
     fprintf(f, "[Enhancements]\n");
