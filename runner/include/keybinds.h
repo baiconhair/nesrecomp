@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include <SDL.h>
 
@@ -106,6 +107,11 @@ NesHotkeyBinding keybinds_hotkey_get(int index);
 /* Returns 1 if the SDL keyboard state matches the hotkey binding
  * (exact match on Ctrl/Alt/Shift modifiers). */
 int keybinds_hotkey_down(int index, const uint8_t *keys, int numkeys, SDL_Keymod sdl_mods);
+
+/* Format the active hotkey binding registered under `key` (e.g. "M" or
+ * "Ctrl+Shift+L") into `out`. Returns 1 if actively bound, 0 if unregistered,
+ * set to "none", or suppressed by a Player 1 binding collision. */
+int keybinds_hotkey_format_by_key(const char *key, char *out, size_t out_len);
 
 /* Returns 1 if scancode is bound to any Player 1 button. */
 int keybinds_is_p1_key(SDL_Scancode scancode);

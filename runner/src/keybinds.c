@@ -913,3 +913,19 @@ int keybinds_hotkey_down(int index, const uint8_t *keys, int numkeys, SDL_Keymod
     if (normalize_sdl_mods(sdl_mods) != b.mods) return 0;
     return keys[b.scancode] ? 1 : 0;
 }
+
+int keybinds_hotkey_format_by_key(const char *key, char *out, size_t out_len) {
+    if (!out || out_len == 0) return 0;
+    out[0] = '\0';
+    if (!key || !key[0]) return 0;
+    for (int i = 0; i < s_hotkey_count; i++) {
+        if (s_hotkey_defs[i].key && strcmp(s_hotkey_defs[i].key, key) == 0) {
+            NesHotkeyBinding b = s_hotkey_bindings[i];
+            if (b.scancode == SDL_SCANCODE_UNKNOWN) return 0;
+            if (b.mods == NES_HK_MOD_NONE && keybinds_is_p1_key(b.scancode)) return 0;
+            format_hotkey_binding(b.scancode, b.mods, out, out_len);
+            return 1;
+        }
+    }
+    return 0;
+}
