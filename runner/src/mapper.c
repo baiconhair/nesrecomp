@@ -827,9 +827,20 @@ void mapper_set_state(const MapperState *in) {
     if (s_mapper_type == 4) {
         mmc3_apply_prg();
         mmc3_apply_chr();
-    }
-    if (s_mapper_type == 40) {
+    } else if (s_mapper_type == 40) {
         mapper40_apply_prg();
+    } else if (s_prg_banks > 0) {
+        if (s_mapper_type == 66) {
+            if (s_prg_banks >= 2) {
+                int max_base = s_prg_banks - 2;
+                if (g_current_bank < 0 || g_current_bank > max_base)
+                    g_current_bank = 0;
+            } else {
+                g_current_bank = 0;
+            }
+        } else if (g_current_bank < 0 || g_current_bank >= s_prg_banks) {
+            g_current_bank = 0;
+        }
     }
     mapper_sync_fast_read_pages();
 }

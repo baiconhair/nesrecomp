@@ -64,6 +64,9 @@ const int16_t *apu_debug_t0(int ch);
  * mutation, no host-only pointers included. */
 int     apu_get_state_blob(uint8_t *buf, int cap);
 
+/* Validate a blob produced by apu_get_state_blob without mutating APU state. */
+int     apu_validate_state_blob(const uint8_t *buf, int len);
+
 /* Restore a blob produced by apu_get_state_blob. Host audio queues are cleared
  * so samples generated before the restored guest state are not replayed. */
 int     apu_set_state_blob(const uint8_t *buf, int len);

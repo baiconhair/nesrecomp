@@ -639,7 +639,8 @@ static void runtime_sync_fast_cycles(void);
 
 void runtime_set_overclock_pct(int pct) {
     runtime_sync_fast_cycles();
-    if (pct < 0) pct = 0; if (pct > 400) pct = 400;
+    if (pct < 0) pct = 0;
+    if (pct > 400) pct = 400;
     s_oc_extra = (uint32_t)((uint64_t)OPS_PER_FRAME * (uint32_t)pct / 100u);
     if (!s_oc_extra) s_oc_free = 0;
 }
@@ -1803,9 +1804,9 @@ static void wram_write_watch(uint16_t a, uint8_t oldv, uint8_t val) {
             char buf[256]; strncpy(buf, e, sizeof buf - 1); buf[sizeof buf - 1] = 0;
             for (char *t = strtok(buf, ","); t && s_ww_n < 16; t = strtok(NULL, ",")) {
                 unsigned x; if (sscanf(t, " 0x%x", &x) == 1 || sscanf(t, " %u", &x) == 1) {
-                    uint16_t a = (uint16_t)x;
-                    if (a < 0x2000) a &= 0x07FF;
-                    s_ww_addrs[s_ww_n++] = a;
+                    uint16_t watch_addr = (uint16_t)x;
+                    if (watch_addr < 0x2000) watch_addr &= 0x07FF;
+                    s_ww_addrs[s_ww_n++] = watch_addr;
                 }
             }
             const char *p = getenv("NESRECOMP_WRITE_WATCH_FILE");
@@ -2491,13 +2492,17 @@ int runtime_get_state_blob(uint8_t *buf, int cap) {
     return (int)sizeof(s);
 }
 
+int runtime_validate_state_blob(const uint8_t *buf, int len) {
+    return (buf != NULL && len == (int)sizeof(RuntimeStateBlob)) ? 1 : 0;
+}
+
 int runtime_set_state_blob(const uint8_t *buf, int len) {
+    RuntimeStateBlob s;
+    if (!buf || len != (int)sizeof(s)) return 0;
     s_fast_cyc_avail = 0;
     s_fast_slice_avail = 0;
     s_fast_pc_mode = 0;
     s_fast_is_oc = 0;
-    RuntimeStateBlob s;
-    if (!buf || len != (int)sizeof(s)) return 0;
     memcpy(&s, buf, sizeof(s));
     g_nes_cycles = s.nes_cycles;
     g_frame_boundary_cyc = s.frame_boundary_cyc;

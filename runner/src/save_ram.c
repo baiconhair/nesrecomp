@@ -41,7 +41,7 @@ static int      s_bound = 0;                 /* s_path resolved (runtime OR UI b
 static int      s_requested = 0;             /* synthetic-SRAM opt-in via request */
 static char     s_basename[256] = "";        /* pinned stem (request or sanitized) */
 static char     s_legacy[1024] = "";         /* optional old save path to migrate */
-static char     s_path[1024] = "";           /* saves/<title>.srm (absolute) */
+static char     s_path[1408] = "";           /* saves/<title>.srm (absolute) */
 static uint8_t  s_snapshot[SRAM_LEN];        /* last-flushed bytes (dirty check) */
 static int      s_dirty = 0;
 uint8_t         g_sram_dirty_pending = 0;
@@ -84,8 +84,11 @@ static int read_file_into(const char *path, uint8_t *dst, size_t len) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     size_t n = fread(dst, 1, len, f);
+    int err = ferror(f);
     fclose(f);
-    return n > 0;
+    if (err || n == 0) return 0;
+    if (n < len) memset(dst + n, 0xFF, len - n);
+    return 1;
 }
 
 static int replace_file_atomic(const char *src, const char *dst) {
@@ -115,9 +118,25 @@ static int copy_file(const char *src, const char *dst) {
     int ok = 1;
     while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
         if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    if (ferror(in) || ferror(out)) ok = 0;
     fclose(in);
-    fclose(out);
+    if (fclose(out) != 0) ok = 0;
     return ok;
+}
+
+static int write_bytes_atomic(const char *path, const uint8_t *src, size_t len) {
+    char tmp[1424];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
+    if (!write_bytes(tmp, src, len)) {
+        remove(tmp);
+        return 0;
+    }
+    if (!replace_file_atomic(tmp, path)) {
+        remove(tmp);
+        return 0;
+    }
+    return 1;
 }
 
 static void backup_path(char *out, size_t max_len) {
@@ -148,7 +167,7 @@ static void resolve_path(const char *basename, const char *default_title) {
 
     char dir[1024];
     nesrecomp_exe_dir(dir, sizeof(dir));
-    char saves_dir[1024];
+    char saves_dir[1104];
     snprintf(saves_dir, sizeof(saves_dir), "%ssaves", dir);
     save_ram_mkdir(saves_dir);   /* ignore EEXIST */
     if (s_subdir[0]) {
@@ -215,7 +234,7 @@ void save_ram_sync_snapshot(void) {
 void save_ram_flush(void) {
     if (!s_active) return;
     if (memcmp(g_sram, s_snapshot, SRAM_LEN) == 0) return;   /* not dirty */
-    if (write_bytes(s_path, g_sram, SRAM_LEN)) {
+    if (write_bytes_atomic(s_path, g_sram, SRAM_LEN)) {
         save_ram_sync_snapshot();
         printf("[SRAM] Saved %s\n", s_path);
     } else {
@@ -265,7 +284,7 @@ long save_ram_size(void) {
     if (!s_bound) return 0;
     FILE *f = fopen(s_path, "rb");
     if (!f) return 0;
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
     long sz = ftell(f);
     fclose(f);
     return sz < 0 ? 0 : sz;
@@ -273,11 +292,19 @@ long save_ram_size(void) {
 
 int save_ram_import(const char *src_path) {
     if (!s_bound || !src_path || !*src_path) return 0;
-    char bak[1100];
+    char bak[1424], tmp[1424];
     backup_path(bak, sizeof(bak));
-    if (save_ram_exists()) copy_file(s_path, bak);   /* best-effort backup */
-    if (!copy_file(src_path, s_path)) {
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", s_path);
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
+    if (!copy_file(src_path, tmp)) {
+        remove(tmp);
         fprintf(stderr, "[SRAM] Import failed: %s -> %s\n", src_path, s_path);
+        return 0;
+    }
+    if (save_ram_exists()) copy_file(s_path, bak);   /* best-effort backup */
+    if (!replace_file_atomic(tmp, s_path)) {
+        remove(tmp);
+        fprintf(stderr, "[SRAM] Import replace failed: %s -> %s\n", src_path, s_path);
         return 0;
     }
     if (read_file_into(s_path, g_sram, SRAM_LEN))
@@ -288,7 +315,7 @@ int save_ram_import(const char *src_path) {
 
 int save_ram_force_flush(void) {
     if (!s_active) return 0;
-    char tmp[1108];
+    char tmp[1424];
     int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", s_path);
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
     if (!write_bytes(tmp, g_sram, SRAM_LEN)) {
@@ -308,7 +335,7 @@ int save_ram_force_flush(void) {
 
 int save_ram_backup_bytes(const void *data, size_t len) {
     if (!s_active || !s_bound || !data || len != SRAM_LEN) return 0;
-    char bak[1100], tmp[1108];
+    char bak[1424], tmp[1432];
     backup_path(bak, sizeof(bak));
     int tn = snprintf(tmp, sizeof(tmp), "%s.tmp", bak);
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return 0;
@@ -328,7 +355,7 @@ int save_ram_backup_bytes(const void *data, size_t len) {
 
 int save_ram_clear(void) {
     if (!s_bound) return 0;
-    char bak[1100];
+    char bak[1424];
     backup_path(bak, sizeof(bak));
     if (save_ram_exists()) { copy_file(s_path, bak); remove(s_path); }
     memset(g_sram, 0xFF, SRAM_LEN);

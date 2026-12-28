@@ -578,6 +578,7 @@ void apu_init(void) {
 
 void apu_set_channel_pan(int ch, float pan) {
     if (ch < 0 || ch >= 5) return;
+    if (isnan(pan)) pan = 0.0f;
     if (pan < -1.0f) pan = -1.0f;
     if (pan >  1.0f) pan =  1.0f;
     if (fabsf(pan) < 1e-5f) pan = 0.0f;
@@ -1303,6 +1304,7 @@ void apu_output_ring_rewind(int head) {
  * it pulls finished samples. Underrun (ring empty on a slow/odd frame) holds the
  * last sample; the DRC bridge's servo + stall-conceal absorb the slight jitter. */
 void apu_generate(int16_t *buf, int n_samples) {
+    if (!buf || n_samples <= 0) return;
     apu_flush();
     int16_t last = 0;
     int16_t lastc[APU_T0_CHANNELS] = {0, 0, 0, 0, 0};
@@ -1338,6 +1340,7 @@ void apu_generate(int16_t *buf, int n_samples) {
 }
 
 void apu_generate_stereo(int16_t *buf_lr, int n_frames) {
+    if (!buf_lr || n_frames <= 0) return;
     apu_flush();
     int16_t last_l = 0, last_r = 0;
     int16_t lastc[APU_T0_CHANNELS] = {0, 0, 0, 0, 0};
@@ -1498,6 +1501,7 @@ static int state_get_f32(const uint8_t *b, int n, int *i, float *v) {
 static int state_get_pulse(const uint8_t *b, int n, int *i, Pulse *p) {
     uint8_t flags, env_start, which;
     float timer_acc_f = 0.0f;
+    memset(p, 0, sizeof(*p));
     if (!state_get_u8(b,n,i,&p->duty) || !state_get_u8(b,n,i,&flags) ||
         !state_get_u8(b,n,i,&p->vol) || !state_get_u8(b,n,i,&p->sweep_period) ||
         !state_get_u8(b,n,i,&p->sweep_shift) || !state_get_u8(b,n,i,&p->sweep_div) ||
@@ -1505,6 +1509,12 @@ static int state_get_pulse(const uint8_t *b, int n, int *i, Pulse *p) {
         !state_get_u8(b,n,i,&p->seq) || !state_get_u8(b,n,i,&p->env_div) ||
         !state_get_u8(b,n,i,&p->env_vol) || !state_get_u8(b,n,i,&env_start) ||
         !state_get_u8(b,n,i,&p->length) || !state_get_u8(b,n,i,&which)) return 0;
+    if (p->duty > 3 || p->vol > 15 || p->sweep_period > 7 || p->sweep_shift > 7 ||
+        p->sweep_div > 7 || p->timer > 0x7FF || p->seq > 7 || p->env_div > 15 ||
+        p->env_vol > 15 || (which != 1 && which != 2) ||
+        !isfinite(timer_acc_f) || timer_acc_f < 0.0f || timer_acc_f > 8192.0f) {
+        return 0;
+    }
     p->timer_acc    = (int32_t)timer_acc_f;
     p->halt         = (flags & 1) != 0;
     p->const_vol    = (flags & 2) != 0;
@@ -1517,71 +1527,117 @@ static int state_get_pulse(const uint8_t *b, int n, int *i, Pulse *p) {
     return 1;
 }
 
-int apu_set_state_blob(const uint8_t *buf, int len) {
+typedef struct {
+    Pulse    p1, p2;
+    Triangle tri;
+    Noise    noise;
+    DMC      dmc;
+    bool     fc_mode;
+    bool     fc_irq_inh;
+    bool     fc_irq_flag;
+    int      fc_cycle_acc;
+    int      dmc_stall;
+} ApuParsedState;
+
+static int apu_parse_state_blob(const uint8_t *buf, int len, ApuParsedState *out) {
     int i = 0;
     uint8_t flags;
     uint32_t u32;
     float f32 = 0.0f;
-    if (!buf || len <= 0) return 0;
+    if (!buf || len <= 0 || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!state_get_pulse(buf, len, &i, &out->p1) ||
+        !state_get_pulse(buf, len, &i, &out->p2)) return 0;
+
+    if (!state_get_u8(buf, len, &i, &flags) ||
+        !state_get_u8(buf, len, &i, &out->tri.linear_load) ||
+        !state_get_u8(buf, len, &i, &out->tri.linear) ||
+        !state_get_u16(buf, len, &i, &out->tri.timer) ||
+        !state_get_f32(buf, len, &i, &f32) ||
+        !state_get_u8(buf, len, &i, &out->tri.seq) ||
+        !state_get_u8(buf, len, &i, &out->tri.length)) return 0;
+    if (out->tri.linear_load > 0x7F || out->tri.linear > 0x7F ||
+        out->tri.timer > 0x7FF || out->tri.seq > 31 ||
+        !isfinite(f32) || f32 < 0.0f || f32 > 8192.0f) return 0;
+    out->tri.timer_acc = (int32_t)f32;
+    out->tri.halt = (flags & 1) != 0;
+    out->tri.linear_reload = (flags & 2) != 0;
+    out->tri.enabled = (flags & 4) != 0;
+
+    if (!state_get_u8(buf, len, &i, &flags) ||
+        !state_get_u8(buf, len, &i, &out->noise.vol) ||
+        !state_get_u8(buf, len, &i, &out->noise.period_idx) ||
+        !state_get_f32(buf, len, &i, &f32) ||
+        !state_get_u16(buf, len, &i, &out->noise.lfsr) ||
+        !state_get_u8(buf, len, &i, &out->noise.env_div) ||
+        !state_get_u8(buf, len, &i, &out->noise.env_vol) ||
+        !state_get_u8(buf, len, &i, &out->noise.length)) return 0;
+    if (out->noise.vol > 15 || out->noise.period_idx > 15 ||
+        out->noise.env_div > 15 || out->noise.env_vol > 15 ||
+        !isfinite(f32) || f32 < 0.0f || f32 > 8192.0f) return 0;
+    out->noise.timer_acc = (int32_t)f32;
+    out->noise.halt = (flags & 1) != 0;
+    out->noise.const_vol = (flags & 2) != 0;
+    out->noise.mode = (flags & 4) != 0;
+    out->noise.env_start = (flags & 8) != 0;
+    out->noise.enabled = (flags & 16) != 0;
+
+    if (!state_get_u8(buf, len, &i, &flags) ||
+        !state_get_u8(buf, len, &i, &out->dmc.rate_idx) ||
+        !state_get_u16(buf, len, &i, &out->dmc.start_addr) ||
+        !state_get_u16(buf, len, &i, &out->dmc.start_len) ||
+        !state_get_u16(buf, len, &i, &out->dmc.cur_addr) ||
+        !state_get_u16(buf, len, &i, &out->dmc.bytes_left) ||
+        !state_get_u8(buf, len, &i, &out->dmc.sample_buf) ||
+        !state_get_u8(buf, len, &i, &out->dmc.shift) ||
+        !state_get_u8(buf, len, &i, &out->dmc.bits_left) ||
+        !state_get_u8(buf, len, &i, &out->dmc.output) ||
+        !state_get_f32(buf, len, &i, &f32)) return 0;
+    if (out->dmc.rate_idx > 15 || out->dmc.bits_left > 8 || out->dmc.output > 127 ||
+        !isfinite(f32) || f32 < 0.0f || f32 > 8192.0f) return 0;
+    out->dmc.timer_acc = (int32_t)f32;
+    out->dmc.loop = (flags & 1) != 0;
+    out->dmc.irq_en = (flags & 2) != 0;
+    out->dmc.irq_flag = (flags & 4) != 0;
+    out->dmc.buf_empty = (flags & 8) != 0;
+    out->dmc.silence = (flags & 16) != 0;
+    out->dmc.enabled = (flags & 32) != 0;
+
+    if (!state_get_u8(buf, len, &i, &flags) || !state_get_u32(buf, len, &i, &u32)) return 0;
+    if (u32 > 37282u) return 0;
+    out->fc_mode = (flags & 1) != 0;
+    out->fc_irq_inh = (flags & 2) != 0;
+    out->fc_irq_flag = (flags & 4) != 0;
+    out->fc_cycle_acc = (int)u32;
+
+    if (!state_get_u32(buf, len, &i, &u32) || i != len) return 0;
+    if (u32 > 0x7FFFFFFFu) return 0;
+    out->dmc_stall = (int)u32;
+    return 1;
+}
+
+int apu_validate_state_blob(const uint8_t *buf, int len) {
+    ApuParsedState parsed;
+    return apu_parse_state_blob(buf, len, &parsed);
+}
+
+int apu_set_state_blob(const uint8_t *buf, int len) {
+    ApuParsedState parsed;
+    if (!apu_parse_state_blob(buf, len, &parsed)) return 0;
+
     s_apu_pending = 0;
     s_fast_cycles = 0;
-    s_timer_periods_ready = 0;
-    if (!state_get_pulse(buf,len,&i,&s_p1) || !state_get_pulse(buf,len,&i,&s_p2)) return 0;
-
-    if (!state_get_u8(buf,len,&i,&flags) ||
-        !state_get_u8(buf,len,&i,&s_tri.linear_load) ||
-        !state_get_u8(buf,len,&i,&s_tri.linear) ||
-        !state_get_u16(buf,len,&i,&s_tri.timer) ||
-        !state_get_f32(buf,len,&i,&f32) ||
-        !state_get_u8(buf,len,&i,&s_tri.seq) ||
-        !state_get_u8(buf,len,&i,&s_tri.length)) return 0;
-    s_tri.timer_acc = (int32_t)f32;
-    s_tri.halt = (flags & 1) != 0;
-    s_tri.linear_reload = (flags & 2) != 0;
-    s_tri.enabled = (flags & 4) != 0;
-
-    if (!state_get_u8(buf,len,&i,&flags) ||
-        !state_get_u8(buf,len,&i,&s_noise.vol) ||
-        !state_get_u8(buf,len,&i,&s_noise.period_idx) ||
-        !state_get_f32(buf,len,&i,&f32) ||
-        !state_get_u16(buf,len,&i,&s_noise.lfsr) ||
-        !state_get_u8(buf,len,&i,&s_noise.env_div) ||
-        !state_get_u8(buf,len,&i,&s_noise.env_vol) ||
-        !state_get_u8(buf,len,&i,&s_noise.length)) return 0;
-    s_noise.timer_acc = (int32_t)f32;
-    s_noise.halt = (flags & 1) != 0;
-    s_noise.const_vol = (flags & 2) != 0;
-    s_noise.mode = (flags & 4) != 0;
-    s_noise.env_start = (flags & 8) != 0;
-    s_noise.enabled = (flags & 16) != 0;
-
-    if (!state_get_u8(buf,len,&i,&flags) ||
-        !state_get_u8(buf,len,&i,&s_dmc.rate_idx) ||
-        !state_get_u16(buf,len,&i,&s_dmc.start_addr) ||
-        !state_get_u16(buf,len,&i,&s_dmc.start_len) ||
-        !state_get_u16(buf,len,&i,&s_dmc.cur_addr) ||
-        !state_get_u16(buf,len,&i,&s_dmc.bytes_left) ||
-        !state_get_u8(buf,len,&i,&s_dmc.sample_buf) ||
-        !state_get_u8(buf,len,&i,&s_dmc.shift) ||
-        !state_get_u8(buf,len,&i,&s_dmc.bits_left) ||
-        !state_get_u8(buf,len,&i,&s_dmc.output) ||
-        !state_get_f32(buf,len,&i,&f32)) return 0;
-    s_dmc.timer_acc = (int32_t)f32;
-    s_dmc.loop = (flags & 1) != 0;
-    s_dmc.irq_en = (flags & 2) != 0;
-    s_dmc.irq_flag = (flags & 4) != 0;
-    s_dmc.buf_empty = (flags & 8) != 0;
-    s_dmc.silence = (flags & 16) != 0;
-    s_dmc.enabled = (flags & 32) != 0;
-
-    if (!state_get_u8(buf,len,&i,&flags) || !state_get_u32(buf,len,&i,&u32)) return 0;
-    s_fc_mode = (flags & 1) != 0;
-    s_fc_irq_inh = (flags & 2) != 0;
-    s_fc_irq_flag = (flags & 4) != 0;
-    s_fc_cycle_acc = (int)u32;
+    s_p1 = parsed.p1;
+    s_p2 = parsed.p2;
+    s_tri = parsed.tri;
+    s_noise = parsed.noise;
+    s_dmc = parsed.dmc;
+    s_fc_mode = parsed.fc_mode;
+    s_fc_irq_inh = parsed.fc_irq_inh;
+    s_fc_irq_flag = parsed.fc_irq_flag;
+    s_fc_cycle_acc = parsed.fc_cycle_acc;
+    s_dmc_stall = parsed.dmc_stall;
     update_fc_next_event();
-    if (!state_get_u32(buf,len,&i,&u32) || i != len) return 0;
-    s_dmc_stall = (int)u32;
     refresh_timer_periods();
     s_timer_periods_ready = 1;
     apu_recompute_next_cpu_event();

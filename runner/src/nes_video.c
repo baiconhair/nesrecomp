@@ -40,7 +40,8 @@ int nes_video_visible_height(void) {
 }
 
 int nes_video_width_for_aspect(double aspect) {
-    if (!(aspect > 0.0)) return 256;
+    if (!(aspect > 0.0) || !isfinite(aspect)) return 256;
+    if (aspect > 32.0) aspect = 32.0;
     if (g_nes_config.crt_aspect) {
         /* CRT 4:3 pixel aspect: 256 native columns fill 4:3, so wider
          * target aspects need proportionally fewer columns (16:9 -> 342, 21:9 -> 448). */
@@ -85,11 +86,14 @@ int nes_video_aspect_from_name(const char *name, NesAspectMode *out) {
 }
 
 void nes_video_request_margins(int left, int right) {
+    const int max_total = NES_MAX_RENDER_WIDTH - 256;
     if (left < 0) left = 0;
     if (right < 0) right = 0;
-    if (256 + left + right > NES_MAX_RENDER_WIDTH) {
+    if (left > max_total) left = max_total;
+    if (right > max_total) right = max_total;
+    if (left + right > max_total) {
         /* Shrink the larger margin first; keep the request satisfiable. */
-        int over = 256 + left + right - NES_MAX_RENDER_WIDTH;
+        int over = left + right - max_total;
         if (left >= right) { left -= over; if (left < 0) { right += left; left = 0; } }
         else               { right -= over; if (right < 0) { left += right; right = 0; } }
     }

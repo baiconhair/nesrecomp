@@ -125,10 +125,11 @@ static const CameraDef s_camera_buttons[] = {
 /* ── INI parsing helpers ──────────────────────────────────────────────────── */
 
 static void trim(char *s) {
-    char *end = s + strlen(s) - 1;
-    while (end > s && isspace((unsigned char)*end)) *end-- = '\0';
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
     char *start = s;
-    while (isspace((unsigned char)*start)) start++;
+    while (*start && isspace((unsigned char)*start)) start++;
     if (start != s) memmove(s, start, strlen(start) + 1);
 }
 
@@ -172,6 +173,7 @@ static uint32_t names_to_mask(const char *val) {
 
 /* Render a button mask back to a "a,b" style name list. */
 static void mask_to_names(uint32_t mask, char *out, size_t n) {
+    if (!out || n == 0) return;
     out[0] = '\0';
     for (int bit = 0; bit < SDL_CONTROLLER_BUTTON_MAX && bit < 32; bit++) {
         if (!(mask & (1u << bit))) continue;
@@ -180,12 +182,12 @@ static void mask_to_names(uint32_t mask, char *out, size_t n) {
         if (out[0]) strncat(out, ",", n - strlen(out) - 1);
         strncat(out, nm, n - strlen(out) - 1);
     }
-    if (!out[0]) strncpy(out, "none", n - 1);
+    if (!out[0]) snprintf(out, n, "none");
 }
 
 /* ── File I/O ─────────────────────────────────────────────────────────────── */
 
-static char s_ini_path[512] = {0};
+static char s_ini_path[1024] = {0};
 
 static void derive_ini_path(const char *exe_path) {
     const char *rl_data = getenv("RECOMPLAUNCHER_DATA");
@@ -213,6 +215,8 @@ static void derive_ini_path(const char *exe_path) {
         if (dir_len + 13 < sizeof(s_ini_path)) {
             memcpy(s_ini_path, exe_path, dir_len);
             strcpy(s_ini_path + dir_len, "keybinds.ini");
+        } else {
+            strcpy(s_ini_path, "keybinds.ini");
         }
     } else {
         strcpy(s_ini_path, "keybinds.ini");
@@ -358,7 +362,10 @@ static void load_ini(const char *path) {
 
         if (cur_pad) {
             if (strcmp(key, "deadzone") == 0) {
-                cur_pad->deadzone = atoi(val);
+                int dz = atoi(val);
+                if (dz < 0) dz = 0;
+                if (dz > 32767) dz = 32767;
+                cur_pad->deadzone = dz;
             } else if (strcmp(key, "analog") == 0) {
                 char vb[16]; size_t i = 0;
                 for (char *c = val; *c && i < sizeof(vb) - 1; c++) vb[i++] = (char)tolower((unsigned char)*c);

@@ -22,11 +22,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stddef.h>
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #define SS_MAGIC   "NSSR"
 #define SS_VERSION 7
 #define SS_APU_BLOB_CAP 256
 #define SS_RUNTIME_BLOB_CAP 256
+#define SS_MAX_FILE_BYTES (64L * 1024L * 1024L)
 /* On-disk id field width for a mod savestate record; must match
  * NES_MOD_SAVESTATE_ID_CAP in mod_savestate.c. */
 #define SS_MOD_ID_CAP 64
@@ -232,6 +239,11 @@ void savestate_describe_offset(const uint8_t *image, size_t len, size_t off,
             id[SS_MOD_ID_CAP - 1] = 0;
             memcpy(&rl, image + p + SS_MOD_ID_CAP, 4);
             size_t body = p + SS_MOD_ID_CAP + 4;
+            if ((size_t)rl > len - body) {
+                if (off < body) snprintf(out, cap, "mod[%s].header", id);
+                else snprintf(out, cap, "mod[%s]+0x%04zx", id, off - body);
+                return;
+            }
             if (off < body + rl) {
                 if (off < body) snprintf(out, cap, "mod[%s].header", id);
                 else snprintf(out, cap, "mod[%s]+0x%04zx", id, off - body);
@@ -393,7 +405,9 @@ int savestate_deserialize(const uint8_t *buf, size_t len, int flags) {
     }
 
     if (ss.runtime_blob_size == 0 || ss.runtime_blob_size > sizeof(ss.runtime_blob) ||
-        ss.apu_blob_size == 0 || ss.apu_blob_size > sizeof(ss.apu_blob)) {
+        ss.apu_blob_size == 0 || ss.apu_blob_size > sizeof(ss.apu_blob) ||
+        !runtime_validate_state_blob(ss.runtime_blob, ss.runtime_blob_size) ||
+        !apu_validate_state_blob(ss.apu_blob, ss.apu_blob_size)) {
         fprintf(stderr, "[SaveState] Invalid subsystem state in %s\n", what);
         return 0;
     }
@@ -495,8 +509,17 @@ int savestate_deserialize(const uint8_t *buf, size_t len, int flags) {
 static uint8_t *s_file_buf;
 static size_t   s_file_cap;
 
+static int savestate_replace_file_atomic(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 1 : 0;
+#else
+    return rename(src, dst) == 0 ? 1 : 0;
+#endif
+}
+
 int savestate_save(const char *path) {
     size_t n = 0;
+    if (!path || !path[0]) return 0;
     if (!s_file_buf) {
         s_file_cap = SS_HEADER_BYTES + sizeof(SaveStateData) + 64u * 1024u;
         s_file_buf = (uint8_t *)malloc(s_file_cap);
@@ -514,10 +537,32 @@ int savestate_save(const char *path) {
         }
         if (!n) return 0;
     }
-    FILE *f = fopen(path, "wb");
-    if (!f) { fprintf(stderr, "[SaveState] Cannot open for write: %s\n", path); return 0; }
-    if (fwrite(s_file_buf, 1, n, f) != n) { fclose(f); return 0; }
-    if (fclose(f) != 0) return 0;
+    size_t path_len = strlen(path);
+    char *tmp_path = (char *)malloc(path_len + 5u);
+    if (!tmp_path) return 0;
+    memcpy(tmp_path, path, path_len);
+    memcpy(tmp_path + path_len, ".tmp", 5u);
+
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) {
+        fprintf(stderr, "[SaveState] Cannot open for write: %s\n", tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+    int write_ok = (fwrite(s_file_buf, 1, n, f) == n);
+    int close_ok = (fclose(f) == 0);
+    if (!write_ok || !close_ok) {
+        remove(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+    if (!savestate_replace_file_atomic(tmp_path, path)) {
+        fprintf(stderr, "[SaveState] Cannot move %s -> %s\n", tmp_path, path);
+        remove(tmp_path);
+        free(tmp_path);
+        return 0;
+    }
+    free(tmp_path);
 
     printf("[SaveState] Saved to %s (frame %llu)\n", path,
            (unsigned long long)g_frame_count);
@@ -525,13 +570,14 @@ int savestate_save(const char *path) {
 }
 
 int savestate_load(const char *path) {
+    if (!path || !path[0]) return 0;
     FILE *f = fopen(path, "rb");
     long size;
     uint8_t *buf;
     int ok;
     if (!f) { fprintf(stderr, "[SaveState] Cannot open: %s\n", path); return 0; }
     if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0 ||
-        fseek(f, 0, SEEK_SET) != 0) {
+        size > SS_MAX_FILE_BYTES || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f);
         return 0;
     }

@@ -1093,7 +1093,10 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
                     lay->slider_rects[drawn] = (SDL_Rect){ track_x, rr.y, track_w, rr.h };
                     draw_rect_fill(r, &trk, C_TRACK_BG);
                     int range = opt->max_val - opt->min_val;
-                    int fw = range > 0 ? (int)(((int64_t)(val - opt->min_val) * track_w) / range) : 0;
+                    int clamped_val = val < opt->min_val ? opt->min_val
+                                    : (val > opt->max_val ? opt->max_val : val);
+                    int fw = range > 0 ? (int)(((int64_t)(clamped_val - opt->min_val) * track_w) / range) : 0;
+                    if (fw > track_w) fw = track_w;
                     if (fw > 0) {
                         SDL_Rect fill = { trk.x, trk.y, fw, trk.h };
                         draw_rect_fill(r, &fill, enabled ? C_ACCENT : C_TEXT_MUTED);
