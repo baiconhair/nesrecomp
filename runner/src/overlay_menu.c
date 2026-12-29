@@ -1009,7 +1009,29 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
             int hk_pill_w = has_hk ? (text_w(hk_buf, sc) + sc * 6) : 0;
             int hk_reserve = has_hk ? (hk_pill_w + sc * 4) : 0;
 
-            int label_area_w = rr.w - ctrl_zone_w - pad_x;
+            int is_sub = (opt->flags & NES_OPT_FLAG_SUB) != 0;
+            int sub_indent = is_sub ? (2 * ch) : 0;
+            int draw_lx = lx + sub_indent;
+            if (is_sub) {
+                int line_t = sc >= 2 ? 2 : 1;
+                int stem_x = lx + ch / 2;
+                int mid_y  = rr.y + rr.h / 2;
+                int next_is_sub = (i + 1 < total) &&
+                    ((st->opts[st->cur_tab][i + 1]->flags & NES_OPT_FLAG_SUB) != 0);
+                int stem_top = rr.y - sc;
+                int stem_bot = next_is_sub ? (rr.y + row_h - sc) : (mid_y + line_t);
+                SDL_Color tree_col = (sel && enabled) ? C_ACCENT
+                                   : (enabled ? C_TEXT_DIM : C_DIVIDER);
+                SDL_Rect vline = { stem_x, stem_top, line_t, stem_bot - stem_top };
+                draw_rect_fill(r, &vline, tree_col);
+                int hlen = (draw_lx - sc * 3) - stem_x;
+                if (hlen > 0) {
+                    SDL_Rect hline = { stem_x, mid_y, hlen, line_t };
+                    draw_rect_fill(r, &hline, tree_col);
+                }
+            }
+
+            int label_area_w = rr.w - ctrl_zone_w - pad_x - sub_indent;
             if (has_hk && label_area_w - badge_w - hk_reserve < 4 * ch) {
                 has_hk = 0;
                 hk_pill_w = 0;
@@ -1018,8 +1040,8 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
             int max_lbl_px = label_area_w - badge_w - hk_reserve;
             char lbl[64];
             format_clipped_px(lbl, sizeof(lbl), opt->label, max_lbl_px, sc);
-            draw_str(r, lx, ty, lbl, sc, enabled ? C_TEXT : C_TEXT_MUTED);
-            int after_lbl_x = lx + text_w(lbl, sc) + sc * 3;
+            draw_str(r, draw_lx, ty, lbl, sc, enabled ? C_TEXT : C_TEXT_MUTED);
+            int after_lbl_x = draw_lx + text_w(lbl, sc) + sc * 3;
             if (restart) {
                 draw_str(r, after_lbl_x, ty, "*", sc, C_WARN);
                 after_lbl_x += text_w("*", sc) + sc * 3;

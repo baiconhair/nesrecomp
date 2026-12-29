@@ -84,7 +84,10 @@ NesConfig g_nes_config = {
     {{0}}, {-1, -1, -1, -1},
     /*no_slowdown*/ 0, /*overclock_pct*/ 100,
     /*smooth_sprites*/ 0, /*wide_actors*/ 0, /*reflections*/ 0,
-    /*underwater_translucency*/ 0, /*emissive_lights*/ 0, /*ability_colors*/ 0,
+    /*underwater_translucency*/ 0, /*emissive_lights*/ 0,
+    /*env_effects*/ 0, /*env_wind_currents*/ 1, /*env_water_caustics*/ 1,
+    /*env_snowfall*/ 1, /*env_ice_aurora*/ 1, /*env_starfield*/ 1,
+    /*ability_colors*/ 0,
     /*animated_stars*/ 0,
     /*clean_scrolling*/ 1, /*expand_hud*/ 1, /*margin_style*/ 1,
     /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0, /*hover_button_mode*/ 0,
@@ -103,7 +106,9 @@ void config_set_defaults(NesConfig *c) {
         1, "",
         {{0}}, {-1, -1, -1, -1},
         0, 100,
-        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0,
+        0, 1, 1, 1, 1, 1,
+        0,
         0,
         1, 1, 1,
         0, 0, 0,
@@ -247,6 +252,18 @@ void config_load(const char *path) {
             g_nes_config.underwater_translucency = val ? 1 : 0;
         else if (!strcmp(key, "EmissiveLights"))
             g_nes_config.emissive_lights = val ? 1 : 0;
+        else if (!strcasecmp(key, "EnvEffects") || !strcasecmp(key, "EnvironmentalEffects"))
+            g_nes_config.env_effects = val ? 1 : 0;
+        else if (!strcasecmp(key, "EnvWindCurrents"))
+            g_nes_config.env_wind_currents = val ? 1 : 0;
+        else if (!strcasecmp(key, "EnvWaterCaustics"))
+            g_nes_config.env_water_caustics = val ? 1 : 0;
+        else if (!strcasecmp(key, "EnvSnowfall"))
+            g_nes_config.env_snowfall = val ? 1 : 0;
+        else if (!strcasecmp(key, "EnvIceAurora"))
+            g_nes_config.env_ice_aurora = val ? 1 : 0;
+        else if (!strcasecmp(key, "EnvStarfield"))
+            g_nes_config.env_starfield = val ? 1 : 0;
         else if (!strcasecmp(key, "AbilityColors") || !strcasecmp(key, "KirbyAbilityColors")) {
             if (!strcasecmp(valstr, "off") || !strcasecmp(valstr, "none") || !strcasecmp(valstr, "vanilla"))
                 g_nes_config.ability_colors = 0;
@@ -343,6 +360,12 @@ static void config_write_struct(const char *path, const NesConfig *c) {
     fprintf(f, "Reflections = %d\n",      c->reflections);
     fprintf(f, "UnderwaterTranslucency = %d\n", c->underwater_translucency);
     fprintf(f, "EmissiveLights = %d\n",   c->emissive_lights);
+    fprintf(f, "EnvEffects = %d\n",       c->env_effects);
+    fprintf(f, "EnvWindCurrents = %d\n",  c->env_wind_currents);
+    fprintf(f, "EnvWaterCaustics = %d\n", c->env_water_caustics);
+    fprintf(f, "EnvSnowfall = %d\n",      c->env_snowfall);
+    fprintf(f, "EnvIceAurora = %d\n",     c->env_ice_aurora);
+    fprintf(f, "EnvStarfield = %d\n",     c->env_starfield);
     {
         const char *ac_name = (c->ability_colors == 1) ? "nes"
                             : (c->ability_colors == 2) ? "rgb" : "off";

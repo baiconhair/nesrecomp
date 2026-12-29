@@ -61,6 +61,12 @@ typedef struct {
     int reflections;                 /* 0 off, 1 on; default 0 */
     int underwater_translucency;     /* 0 off, 1 on; default 0 */
     int emissive_lights;             /* 0 off, 1 on; default 0 */
+    int env_effects;                 /* 0 off, 1 on; default 0 (master toggle) */
+    int env_wind_currents;           /* 0 off, 1 on; default 1 (sub-option) */
+    int env_water_caustics;          /* 0 off, 1 on; default 1 (sub-option) */
+    int env_snowfall;                /* 0 off, 1 on; default 1 (sub-option) */
+    int env_ice_aurora;              /* 0 off, 1 on; default 1 (sub-option) */
+    int env_starfield;               /* 0 off, 1 on; default 1 (sub-option) */
     int ability_colors;              /* 0 off, 1 nes, 2 rgb; default 0 */
     int animated_stars;              /* 0 off, 1 on; default 0 */
     int clean_scrolling;             /* 0 off, 1 on; default 1 */

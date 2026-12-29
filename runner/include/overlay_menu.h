@@ -32,6 +32,7 @@ enum {
     NES_OPT_FLAG_NONE    = 0,
     NES_OPT_FLAG_RESTART = 1 << 0, /* shows [Restart] badge & footer note */
     NES_OPT_FLAG_HIDE    = 1 << 1, /* conditionally skipped */
+    NES_OPT_FLAG_SUB     = 1 << 2, /* visually indented sub-option with tree connector */
 };
 
 typedef struct NesOverlayOption {
