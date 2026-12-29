@@ -1854,6 +1854,10 @@ int __attribute__((weak)) game_get_max_players(void) {
     return 0;
 }
 
+const char * __attribute__((weak)) game_get_overlay_badge(void) {
+    return NULL;
+}
+
 void __attribute__((weak)) game_on_overlay_closed(void) {
 }
 

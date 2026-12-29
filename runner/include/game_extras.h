@@ -112,6 +112,10 @@ const struct NesOverlayOption *game_get_overlay_options(int *out_count);
  * Controls tab (return 0 to use the runner's NESRECOMP_INPUT_SEATS default). */
 int game_get_max_players(void);
 
+/* Optional subtle badge shown in the top-right of the overlay header
+ * (e.g. ROM revision "Rev 0" / "Rev 1"). Return NULL or "" to omit. */
+const char *game_get_overlay_badge(void);
+
 /* Optional callback invoked right after the in-game overlay closes and before
  * gameplay resumes, so game-specific hotkey edge detectors can resync. */
 void game_on_overlay_closed(void);

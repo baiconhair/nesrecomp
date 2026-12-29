@@ -858,8 +858,23 @@ static void render_overlay(SDL_Renderer *r, OverlayState *st, OverlayLayout *lay
                      lay->panel.y + (hdr_h - ch) / 2,
                      sbuf, sc, st->status_col);
         }
-    } else if (st->status_msg[0] && now >= st->status_until_ms) {
-        st->status_msg[0] = '\0';
+    } else {
+        if (st->status_msg[0] && now >= st->status_until_ms) {
+            st->status_msg[0] = '\0';
+        }
+        const char *badge = game_get_overlay_badge();
+        if (badge && badge[0]) {
+            int title_w = text_w("PAUSE MENU", sc);
+            int max_badge_px = lay->panel.w - pad_x * 2 - title_w - 2 * ch;
+            if (max_badge_px > 0) {
+                char bbuf[48];
+                format_clipped_px(bbuf, sizeof(bbuf), badge, max_badge_px, sc);
+                int bw = text_w(bbuf, sc);
+                draw_str(r, lay->panel.x + lay->panel.w - pad_x - bw,
+                         lay->panel.y + (hdr_h - ch) / 2,
+                         bbuf, sc, C_TEXT_MUTED);
+            }
+        }
     }
 
     /* Tab bar */
