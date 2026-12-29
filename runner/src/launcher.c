@@ -181,19 +181,22 @@ static int verify_rom(const char *path, uint32_t expected_crc) {
         fprintf(stderr, "[Launcher] Cannot open '%s'\n", path);
         return 0;
     }
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return 0; }
     long sz = ftell(f);
-    rewind(f);
+    size_t hdr = 16;
+    if (sz <= (long)hdr || sz > 64L * 1024L * 1024L || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 0;
+    }
 
     uint8_t *data = (uint8_t *)malloc((size_t)sz);
     if (!data) { fclose(f); return 0; }
-    fread(data, 1, (size_t)sz, f);
+    size_t nread = fread(data, 1, (size_t)sz, f);
     fclose(f);
+    if (nread != (size_t)sz) { free(data); return 0; }
 
     /* Skip 16-byte iNES header so different header variants of the
        same ROM (NES 2.0 vs iNES 1.0) produce the same CRC32. */
-    size_t hdr = 16;
-    if ((size_t)sz <= hdr) { free(data); return 0; }
     uint32_t actual = crc32_compute(data + hdr, (size_t)sz - hdr);
     free(data);
 
@@ -656,7 +659,7 @@ reopen_recomp_launcher:
             }
         }
         if (explicit_rom && explicit_rom[0] != '\0') {
-            strncpy(rom_path, explicit_rom, sizeof(rom_path) - 1);
+            snprintf(rom_path, sizeof(rom_path), "%s", explicit_rom);
             /* Still verify CRC, but do not re-prompt on mismatch — just warn */
             if (expected_crc != 0 && !verify_rom(rom_path, expected_crc)) {
                 fprintf(stderr, "[Launcher] Warning: CRC mismatch for '%s' — continuing anyway\n",
@@ -664,7 +667,7 @@ reopen_recomp_launcher:
             }
         } else if (argc >= 2 && argv[1][0] != '-') {
             /* Backwards-compatible: ROM path given on command line */
-            strncpy(rom_path, argv[1], sizeof(rom_path) - 1);
+            snprintf(rom_path, sizeof(rom_path), "%s", argv[1]);
             /* Still verify CRC, but don't re-prompt on mismatch — just warn */
             if (expected_crc != 0 && !verify_rom(rom_path, expected_crc)) {
                 fprintf(stderr, "[Launcher] Warning: CRC mismatch for '%s' — continuing anyway\n",

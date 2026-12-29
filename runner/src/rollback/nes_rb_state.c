@@ -162,7 +162,7 @@ int nes_rb_state_load(const uint8_t *buf, size_t len)
 
     if (!buf || len < 4u + RB_TRAILER_BYTES) return 0;
     memcpy(&v7_len, buf, 4);
-    if ((size_t)v7_len + 4u + RB_TRAILER_BYTES != len) return 0;
+    if ((size_t)v7_len != len - 4u - RB_TRAILER_BYTES) return 0;
     t = buf + 4 + v7_len;
     if (memcmp(t, RB_TRAILER_MAGIC, 4) != 0 || t[4] != RB_TRAILER_VERSION)
         return 0;
@@ -279,12 +279,14 @@ void nes_rb_state_describe(const uint8_t *img, size_t len, size_t off,
     if (img && len >= 4) {
         uint32_t v7 = 0;
         memcpy(&v7, img, 4);
-        if (off >= 4u + v7) {
-            size_t t = off - 4u - v7;
+        if (off >= 4u + (size_t)v7) {
+            size_t t = off - 4u - (size_t)v7;
             snprintf(what, cap, t < 5 ? "rb_trailer_header" : "logical_input+%zu",
                      t < 5 ? t : t - 5);
             return;
         }
+        savestate_describe_offset(img + 4, len - 4, off - 4, what, cap);
+        return;
     }
-    savestate_describe_offset(img + 4, len - 4, off - 4, what, cap);
+    savestate_describe_offset(NULL, 0, off - 4, what, cap);
 }

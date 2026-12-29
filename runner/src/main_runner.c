@@ -93,7 +93,7 @@ static SDL_mutex   *s_audio_mtx    = NULL;
 static const char *s_script_path    = NULL;
 static const char *s_record_path    = NULL;
 static const char *s_loadstate_path = NULL;
-static char        s_savestate_dir[1024] = "./savestates";
+static char        s_savestate_dir[1040] = "./savestates";
 
 static void savestate_slots_init(void) {
     char exe_dir[1024];
@@ -1068,9 +1068,16 @@ static int video_apply_pending(void) {
             SDL_DestroyTexture(s_hd_texture);
             s_hd_texture = SDL_CreateTexture(s_renderer, SDL_PIXELFORMAT_ARGB8888,
                                              SDL_TEXTUREACCESS_STREAMING, hw, hh);
-            int hd_active = !ppu_renderer_custom_render_active();
-            runner_sync_logical_presentation(hd_active ? log_w * s_hd_scale : log_w,
-                                             hd_active ? vis_h * s_hd_scale : vis_h);
+            if (s_hd_texture) {
+                int hd_active = !ppu_renderer_custom_render_active();
+                runner_sync_logical_presentation(hd_active ? log_w * s_hd_scale : log_w,
+                                                 hd_active ? vis_h * s_hd_scale : vis_h);
+            } else {
+                free(s_hd_buf); s_hd_buf = NULL;
+                hdpack_unload();
+                s_hd_scale = 1;
+                runner_sync_logical_presentation(log_w, vis_h);
+            }
         } else {
             /* Pack side channel could not follow: drop to native output. */
             if (nb) s_hd_buf = nb;
@@ -1554,6 +1561,10 @@ void save_png(const char *path, int w, int h, const void *rgb, int stride) {
 /* Save an ARGB8888 buffer as PNG. Callable from game code (emulated mode screenshots). */
 void runner_save_argb_png(const char *path, const uint32_t *argb, int w, int h) {
     static uint8_t rgb[NES_MAX_RENDER_WIDTH * 240 * 3];  /* max framebuffer width */
+    if (!path || !path[0] || !argb || w <= 0 || h <= 0 ||
+        w > NES_MAX_RENDER_WIDTH || h > 240) {
+        return;
+    }
     int pixels = w * h;
     for (int i = 0; i < pixels; i++) {
         uint32_t px = argb[i];
@@ -1653,11 +1664,12 @@ static inline void debug_log_frame(uint64_t frame) { (void)frame; }
 static void zapper_mouse_to_nes(int mouse_x, int mouse_y) {
     if (!s_renderer || !s_window) return;
     /* Get the actual renderer output size (accounts for DPI scaling) */
-    int out_w, out_h;
+    int out_w = 0, out_h = 0;
     SDL_GetRendererOutputSize(s_renderer, &out_w, &out_h);
     /* Get window size to compute DPI ratio */
-    int win_w, win_h;
+    int win_w = 0, win_h = 0;
     SDL_GetWindowSize(s_window, &win_w, &win_h);
+    if (out_w <= 0 || out_h <= 0 || win_w <= 0 || win_h <= 0 || g_render_width <= 0) return;
     /* Mouse events use window coordinates — scale to output pixels */
     float dpi_x = (float)out_w / win_w;
     float dpi_y = (float)out_h / win_h;
@@ -3238,50 +3250,77 @@ static bool load_rom(const char *path) {
     if (!f) { fprintf(stderr, "Cannot open %s\n", path); return false; }
 
     uint8_t header[16];
-    fread(header, 1, 16, f);
+    if (fread(header, 1, 16, f) != 16) {
+        fprintf(stderr, "Truncated iNES header in %s\n", path);
+        fclose(f); return false;
+    }
 
     if (header[0]!='N'||header[1]!='E'||header[2]!='S'||header[3]!=0x1A) {
         fprintf(stderr, "Not an iNES ROM\n");
         fclose(f); return false;
     }
 
-    s_prg_banks   = header[4];
+    int prg_banks = header[4];
     int chr_banks = header[5];
+    if (prg_banks <= 0) {
+        fprintf(stderr, "Invalid iNES PRG bank count: %d\n", prg_banks);
+        fclose(f); return false;
+    }
     int mapper    = ((header[6] >> 4) & 0x0F) | (header[7] & 0xF0);
     int mirroring = (header[6] & 0x01);  /* 0=horizontal, 1=vertical */
     int has_trainer = (header[6] & 0x04) ? 1 : 0;
     s_rom_has_battery = (header[6] & 0x02) ? 1 : 0;
 
     printf("[Runner] ROM: %d PRG banks x 16KB, %d CHR banks x 8KB, Mapper %d\n",
-           s_prg_banks, chr_banks, mapper);
+           prg_banks, chr_banks, mapper);
 
-    if (has_trainer) fseek(f, 512, SEEK_CUR);
+    if (has_trainer && fseek(f, 512, SEEK_CUR) != 0) {
+        fprintf(stderr, "Truncated iNES trainer in %s\n", path);
+        fclose(f); return false;
+    }
 
     /* Load PRG ROM */
-    size_t prg_size = (size_t)s_prg_banks * 0x4000;
-    s_prg_data = (uint8_t *)malloc(prg_size);
-    if (!s_prg_data) { fclose(f); return false; }
-    fread(s_prg_data, 1, prg_size, f);
+    size_t prg_size = (size_t)prg_banks * 0x4000;
+    uint8_t *prg_data = (uint8_t *)calloc(1, prg_size);
+    if (!prg_data) { fclose(f); return false; }
+    if (fread(prg_data, 1, prg_size, f) != prg_size) {
+        fprintf(stderr, "Truncated PRG ROM in %s\n", path);
+        free(prg_data); fclose(f); return false;
+    }
 
     /* Load CHR ROM, if present.
      * For multi-bank CHR ROM, store the full data for mapper bank switching.
      * The mapper will copy the correct bank(s) into g_chr_ram (8KB PPU view).
      * For CHR RAM games (chr_banks==0), g_chr_ram starts zeroed and
      * is populated dynamically via PPU $2007 DMA writes. */
+    uint8_t *chr_data = NULL;
     if (chr_banks > 0) {
         size_t chr_size = (size_t)chr_banks * 0x2000;
-        s_chr_rom_full = (uint8_t *)malloc(chr_size);
-        if (s_chr_rom_full) {
-            size_t n = fread(s_chr_rom_full, 1, chr_size, f);
-            printf("[Runner] CHR ROM: loaded %zu bytes (%d banks)\n", n, chr_banks);
-            /* Copy first 8KB into g_chr_ram as initial state */
-            size_t init_size = (chr_size < sizeof(g_chr_ram)) ? chr_size : sizeof(g_chr_ram);
-            memcpy(g_chr_ram, s_chr_rom_full, init_size);
+        chr_data = (uint8_t *)calloc(1, chr_size);
+        if (!chr_data) {
+            free(prg_data); fclose(f); return false;
         }
+        size_t n = fread(chr_data, 1, chr_size, f);
+        if (n != chr_size) {
+            fprintf(stderr, "Truncated CHR ROM in %s (got %zu of %zu bytes)\n",
+                    path, n, chr_size);
+            free(chr_data); free(prg_data); fclose(f); return false;
+        }
+        printf("[Runner] CHR ROM: loaded %zu bytes (%d banks)\n", n, chr_banks);
+        /* Copy first 8KB into g_chr_ram as initial state */
+        size_t init_size = (chr_size < sizeof(g_chr_ram)) ? chr_size : sizeof(g_chr_ram);
+        memcpy(g_chr_ram, chr_data, init_size);
         g_chr_is_rom = 1; /* protect CHR ROM from PPU $2007 writes */
+    } else {
+        g_chr_is_rom = 0;
     }
 
     fclose(f);
+    free(s_prg_data);
+    free(s_chr_rom_full);
+    s_prg_data = prg_data;
+    s_prg_banks = prg_banks;
+    s_chr_rom_full = chr_data;
 
     const uint8_t *fixed = s_prg_data + (size_t)(s_prg_banks - 1) * 0x4000;
     uint16_t nmi   = fixed[0x3FFA] | ((uint16_t)fixed[0x3FFB] << 8);
@@ -3343,7 +3382,10 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
         else if (strcmp(argv[i], "--loadstate") == 0 && i+1 < argc) s_loadstate_path = argv[++i];
         else if (strcmp(argv[i], "--debug")     == 0) s_debug = 1;
         else if (strcmp(argv[i], "--smoke")     == 0 && i+1 < argc) s_smoke_frames   = atoi(argv[++i]);
-        else if (strcmp(argv[i], "--smoke-interval") == 0 && i+1 < argc) s_smoke_interval = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--smoke-interval") == 0 && i+1 < argc) {
+            s_smoke_interval = atoi(argv[++i]);
+            if (s_smoke_interval < 1) s_smoke_interval = 1;
+        }
         else if (strcmp(argv[i], "--smoke-output")   == 0 && i+1 < argc) s_smoke_output   = argv[++i];
         else if (strcmp(argv[i], "--benchmark") == 0 && i+1 < argc) s_benchmark_frames = atoi(argv[++i]);
         else if (strcmp(argv[i], "--benchmark-sdl") == 0) s_benchmark_sdl = 1;
@@ -3595,7 +3637,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
             rc.max_correction = 0.025;
             rc.preroll_ms  = 70.0;
             rc.stretch_enable = 0;
-            s_bridge_ready = (rab_init(&s_bridge, &rc) == 0);
+            s_bridge_ready = (s_audio_mtx != NULL) && (rab_init(&s_bridge, &rc) == 0);
             SDL_PauseAudioDevice(s_audio_dev, 0); /* start playback */
             update_apu_output_state();
             printf("[APU] Audio device opened: %d Hz, %d ch  (bridge=%s, target=%.0fms)\n",
@@ -3856,6 +3898,7 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
     if (s_watch_window) { SDL_DestroyWindow(s_watch_window); s_watch_window = NULL; }
     SDL_Quit();
     free(s_prg_data); s_prg_data = NULL;
+    free(s_chr_rom_full); s_chr_rom_full = NULL;
 #ifdef NESRECOMP_NET
     if (nes_netplay_active()) {
         nes_netplay_shutdown();
@@ -4114,7 +4157,7 @@ int runner_savestate_undo_load_queued(void) {
 }
 
 void runner_import_srm_and_reset(const char *temp_path) {
-    if (save_ram_import(temp_path) == 0) {
+    if (save_ram_import(temp_path)) {
         runtime_session_reset();
         runtime_init();
         game_on_init();

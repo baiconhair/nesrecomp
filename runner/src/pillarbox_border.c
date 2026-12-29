@@ -86,7 +86,7 @@ int pillarbox_border_clamp_intensity(int pct) {
 }
 
 static inline uint8_t clamp_u8_f(float v) {
-    if (v <= 0.0f) return 0;
+    if (!(v > 0.0f)) return 0;
     if (v >= 255.0f) return 255;
     return (uint8_t)(v + 0.5f);
 }
@@ -185,16 +185,16 @@ static void ensure_downsample_cache(int src_w, int src_h) {
     s_ds_cache.src_w = src_w;
     s_ds_cache.src_h = src_h;
     for (int tx = 0; tx < PB_W; tx++) {
-        int x0 = (tx * src_w) / PB_W;
-        int x1 = ((tx + 1) * src_w) / PB_W;
+        int x0 = (int)(((int64_t)tx * src_w) / PB_W);
+        int x1 = (int)(((int64_t)(tx + 1) * src_w) / PB_W);
         if (x1 <= x0) x1 = x0 + 1;
         if (x1 > src_w) x1 = src_w;
         s_ds_cache.sx0[tx] = x0;
         s_ds_cache.sx1[tx] = x1;
     }
     for (int ty = 0; ty < PB_H; ty++) {
-        int y0 = (ty * src_h) / PB_H;
-        int y1 = ((ty + 1) * src_h) / PB_H;
+        int y0 = (int)(((int64_t)ty * src_h) / PB_H);
+        int y1 = (int)(((int64_t)(ty + 1) * src_h) / PB_H);
         if (y1 <= y0) y1 = y0 + 1;
         if (y1 > src_h) y1 = src_h;
         s_ds_cache.sy0[ty] = y0;

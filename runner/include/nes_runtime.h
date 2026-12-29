@@ -711,6 +711,7 @@ extern uint8_t g_oamaddr;
 /* Save-state support for private timing, bus, controller, and Loopy-PPU state.
  * The byte blob is opaque outside runtime.c and versioned by savestate.c. */
 int runtime_get_state_blob(uint8_t *buf, int cap);
+int runtime_validate_state_blob(const uint8_t *buf, int len);
 int runtime_set_state_blob(const uint8_t *buf, int len);
 
 /* ---- Dispatch miss monitor ---- */

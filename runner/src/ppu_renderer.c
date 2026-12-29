@@ -936,7 +936,6 @@ static void render_frame_native(uint32_t *framebuf, int stride) {
             /* Scroll origin in combined 512×480 nametable space.
              * PPUCTRL bits 0-1 select the base nametable (add 256 or 240 to scroll). */
             int origin_x = scroll_x + ((ppuctrl_row & 0x01) ? 256 : 0);
-            int origin_y = scroll_y + ((ppuctrl_row & 0x02) ? 240 : 0);
 
             /* (Re)initialize the vertical PPU state on the first scanline, on a
              * sprite-0 use_hud transition, on a mapper-40 split transition, OR

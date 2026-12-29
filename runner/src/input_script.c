@@ -88,9 +88,12 @@ static uint64_t s_wait_predicate_start_frame = UINT64_MAX;
 #define WAIT_PREDICATE_TIMEOUT_FRAMES (30 * 60)  /* 30 seconds at 60fps */
 
 static void trim(char *s) {
-    char *p = s + strlen(s) - 1;
-    while (p >= s && isspace((unsigned char)*p)) *p-- = '\0';
-    while (*s && isspace((unsigned char)*s)) memmove(s, s+1, strlen(s));
+    if (!s) return;
+    size_t len = strlen(s);
+    while (len > 0 && isspace((unsigned char)s[len - 1])) s[--len] = '\0';
+    char *start = s;
+    while (*start && isspace((unsigned char)*start)) start++;
+    if (start != s) memmove(s, start, strlen(start) + 1);
 }
 
 int script_load(const char *path) {
@@ -232,7 +235,7 @@ void script_tick(uint64_t frame, const uint8_t *ram) {
 
         if (c->type == CMD_WAIT) {
             if (s_wait_left == 0) {
-                if (c->iarg == 0) { s_cmd_cursor++; continue; }
+                if (c->iarg <= 0) { s_cmd_cursor++; continue; }
                 s_wait_left = c->iarg;
             }
             s_wait_left--;
@@ -320,7 +323,7 @@ void script_tick(uint64_t frame, const uint8_t *ram) {
             case CMD_SCREENSHOT: {
                 char name[128];
                 if (c->sarg[0])
-                    strncpy(name, c->sarg, sizeof(name)-1);
+                    snprintf(name, sizeof(name), "%s", c->sarg);
                 else
                     snprintf(name, sizeof(name), "%snes_script_%03d.png", s_shot_prefix, s_auto_shot_num++);
                 snprintf(s_shot_pending, sizeof(s_shot_pending), "%s", name);
@@ -449,12 +452,12 @@ int script_has_trigger_override(void) {
 }
 
 int script_wants_screenshot(char *buf, int buflen) {
-    if (!s_shot_pending[0]) return 0;
+    if (!buf || buflen <= 0 || !s_shot_pending[0]) return 0;
     /* If path is absolute (starts with drive letter: or /), use as-is */
     if (s_shot_pending[1] == ':' || s_shot_pending[0] == '/' || s_shot_pending[0] == '\\')
-        snprintf(buf, buflen, "%s", s_shot_pending);
+        snprintf(buf, (size_t)buflen, "%s", s_shot_pending);
     else
-        snprintf(buf, buflen, "C:/temp/%s", s_shot_pending);
+        snprintf(buf, (size_t)buflen, "C:/temp/%s", s_shot_pending);
     s_shot_pending[0] = '\0';
     return 1;
 }
@@ -474,6 +477,12 @@ static uint64_t s_rec_last_frame = 0;
 static int      s_rec_opened    = 0;
 
 void record_open(const char *path) {
+    if (s_rec_file) { fclose(s_rec_file); s_rec_file = NULL; }
+    s_rec_prev_btn = 0;
+    s_rec_prev_turbo = 0;
+    s_rec_last_frame = 0;
+    s_rec_opened = 0;
+    if (!path || !path[0]) return;
     s_rec_file = fopen(path, "w");
     if (!s_rec_file) { fprintf(stderr, "[Record] Cannot open: %s\n", path); return; }
     fprintf(s_rec_file, "# NES input recording\n");
@@ -492,7 +501,7 @@ void record_close(void) {
 
 void record_loadstate(uint64_t frame, const char *path) {
     if (!s_rec_file) return;
-    uint64_t delta = frame - s_rec_last_frame;
+    uint64_t delta = (frame >= s_rec_last_frame) ? (frame - s_rec_last_frame) : 0;
     fprintf(s_rec_file, "WAIT %llu\n", (unsigned long long)delta);
     fprintf(s_rec_file, "LOAD_STATE %s\n", path);
     fflush(s_rec_file);
@@ -515,7 +524,7 @@ void record_tick(uint64_t frame, uint8_t buttons, int turbo) {
     if (!changed_btn && !changed_turbo) return;
 
     /* On first change (or after a gap) emit a WAIT */
-    uint64_t delta = frame - s_rec_last_frame;
+    uint64_t delta = (frame >= s_rec_last_frame) ? (frame - s_rec_last_frame) : 0;
     if (delta > 0 || !s_rec_opened) {
         fprintf(s_rec_file, "WAIT %llu\n", (unsigned long long)delta);
         s_rec_opened = 0;

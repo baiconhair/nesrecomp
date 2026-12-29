@@ -23,6 +23,7 @@
 #endif
 
 void nesrecomp_exe_dir(char *out, size_t max_len) {
+    if (!out || max_len == 0) return;
     /* RecompLauncher sets RECOMPLAUNCHER_DATA to the persistent per-game data
      * folder ({data}). When set, it takes precedence over $APPIMAGE and the
      * executable path so config.ini, saves, savestates, and logs stay in {data}. */
@@ -137,7 +138,7 @@ void config_set_defaults(NesConfig *c) {
 }
 
 const char *config_path(void) {
-    static char path[1024];
+    static char path[1040];
     char dir[1024];
     /* config.ini lives next to the exe (next to the .AppImage on Linux) —
      * one location, no directory walk-up, no alternate-name search. */
@@ -171,10 +172,15 @@ void config_load(const char *path) {
     config_set_defaults(&g_nes_config);
     s_persisted_config = g_nes_config;
     s_has_persisted_config = 1;
+    if (!path || !path[0]) return;
     FILE *f = fopen(path, "r");
     if (!f) return;
-    char line[256];
+    char line[1024];
     while (fgets(line, sizeof(line), f)) {
+        if (!strchr(line, '\n')) {
+            int ch;
+            while ((ch = fgetc(f)) != EOF && ch != '\n') {}
+        }
         char *s = trim(line);
         if (*s == '\0' || *s == '#' || *s == ';' || *s == '[') continue;
         char *eq = strchr(s, '=');
@@ -216,7 +222,7 @@ void config_load(const char *path) {
             char *end = NULL;
             long v = strtol(valstr, &end, 10);
             if (end != valstr && *end == '\0') {
-                g_nes_config.border_intensity = clampi((int)v, 0, 100);
+                g_nes_config.border_intensity = (v < 0) ? 0 : (v > 100 ? 100 : (int)v);
             } else {
                 fprintf(stderr, "[Config] Invalid BorderIntensity '%s'; keeping %d\n",
                         valstr, g_nes_config.border_intensity);
@@ -310,9 +316,28 @@ void config_load(const char *path) {
     s_has_persisted_config = 1;
 }
 
-static void config_write_struct(const char *path, const NesConfig *c) {
-    FILE *f = fopen(path, "w");
-    if (!f) { fprintf(stderr, "[Config] Cannot write %s\n", path); return; }
+static int config_replace_file_atomic(const char *src, const char *dst) {
+#ifdef _WIN32
+    return MoveFileExA(src, dst, MOVEFILE_REPLACE_EXISTING) ? 1 : 0;
+#else
+    return rename(src, dst) == 0 ? 1 : 0;
+#endif
+}
+
+static int config_write_struct(const char *path, const NesConfig *c) {
+    if (!path || !path[0] || !c) return 0;
+    size_t path_len = strlen(path);
+    char *tmp_path = (char *)malloc(path_len + 5u);
+    if (!tmp_path) return 0;
+    memcpy(tmp_path, path, path_len);
+    memcpy(tmp_path + path_len, ".tmp", 5u);
+
+    FILE *f = fopen(tmp_path, "w");
+    if (!f) {
+        fprintf(stderr, "[Config] Cannot write %s\n", path);
+        free(tmp_path);
+        return 0;
+    }
     fprintf(f, "# NESRecomp settings — edited by the launcher's Settings view.\n");
     fprintf(f, "[Display]\n");
     fprintf(f, "WindowScale = %d\n",   c->window_scale);
@@ -382,13 +407,28 @@ static void config_write_struct(const char *path, const NesConfig *c) {
                             : (c->hover_button_mode == 2) ? "jump" : "up";
         fprintf(f, "HoverButton = %s\n",  hb_name);
     }
-    fclose(f);
+    int err = ferror(f);
+    if (fclose(f) != 0 || err) {
+        remove(tmp_path);
+        free(tmp_path);
+        fprintf(stderr, "[Config] Failed to write %s\n", path);
+        return 0;
+    }
+    if (!config_replace_file_atomic(tmp_path, path)) {
+        remove(tmp_path);
+        free(tmp_path);
+        fprintf(stderr, "[Config] Failed to replace %s\n", path);
+        return 0;
+    }
+    free(tmp_path);
+    return 1;
 }
 
 void config_save(const char *path) {
-    config_write_struct(path, &g_nes_config);
-    s_persisted_config = g_nes_config;
-    s_has_persisted_config = 1;
+    if (config_write_struct(path, &g_nes_config)) {
+        s_persisted_config = g_nes_config;
+        s_has_persisted_config = 1;
+    }
 }
 
 void config_set_persisted_field(size_t offset, size_t size, const void *value) {
