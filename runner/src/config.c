@@ -92,6 +92,7 @@ NesConfig g_nes_config = {
     /*animated_stars*/ 0,
     /*clean_scrolling*/ 1, /*expand_hud*/ 1, /*margin_style*/ 1,
     /*jump_buffer_frames*/ 0, /*coyote_time_frames*/ 0, /*hover_button_mode*/ 0,
+    /*keep_ability_on_hit*/ 0,
 };
 
 void config_set_defaults(NesConfig *c) {
@@ -112,7 +113,7 @@ void config_set_defaults(NesConfig *c) {
         0,
         0,
         1, 1, 1,
-        0, 0, 0,
+        0, 0, 0, 0,
     };
 #ifdef __ANDROID__
     d.widescreen = 1;
@@ -306,6 +307,16 @@ void config_load(const char *path) {
             else
                 g_nes_config.hover_button_mode = clampi(val, 0, 2);
         }
+        else if (!strcasecmp(key, "KeepAbilityOnHit") || !strcasecmp(key, "keep_ability_on_hit")) {
+            if (!strcasecmp(valstr, "off") || !strcasecmp(valstr, "none") || !strcasecmp(valstr, "vanilla") || !strcasecmp(valstr, "nes") || !strcasecmp(valstr, "false"))
+                g_nes_config.keep_ability_on_hit = 0;
+            else if (!strcasecmp(valstr, "modern") || !strcasecmp(valstr, "chance") || !strcasecmp(valstr, "on") || !strcasecmp(valstr, "true"))
+                g_nes_config.keep_ability_on_hit = 1;
+            else if (!strcasecmp(valstr, "always") || !strcasecmp(valstr, "keep") || !strcasecmp(valstr, "never"))
+                g_nes_config.keep_ability_on_hit = 2;
+            else
+                g_nes_config.keep_ability_on_hit = clampi(val, 0, 2);
+        }
     }
     fclose(f);
     /* Player 2 no longer has a second keyboard layout. Treat legacy keyboard
@@ -406,6 +417,11 @@ static int config_write_struct(const char *path, const NesConfig *c) {
         const char *hb_name = (c->hover_button_mode == 1) ? "both"
                             : (c->hover_button_mode == 2) ? "jump" : "up";
         fprintf(f, "HoverButton = %s\n",  hb_name);
+    }
+    {
+        const char *ka_name = (c->keep_ability_on_hit == 1) ? "modern"
+                            : (c->keep_ability_on_hit == 2) ? "always" : "off";
+        fprintf(f, "KeepAbilityOnHit = %s\n", ka_name);
     }
     int err = ferror(f);
     if (fclose(f) != 0 || err) {

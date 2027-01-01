@@ -75,6 +75,7 @@ typedef struct {
     int jump_buffer_frames;          /* 0 off, 1..15 frames; default 0 */
     int coyote_time_frames;          /* 0 off, 1..15 frames; default 0 */
     int hover_button_mode;           /* 0=up (stock NES), 1=both (A+Up), 2=jump (A only); default 0 */
+    int keep_ability_on_hit;         /* 0=off (stock NES), 1=modern (chance), 2=always; default 0 */
 } NesConfig;
 
 extern NesConfig g_nes_config;
