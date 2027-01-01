@@ -69,14 +69,17 @@ typedef struct {
     char    sarg[128];     /* filename, message, state path, or host key name */
 } Cmd;
 
-#define MAX_CMDS 4096
-static Cmd    s_cmds[MAX_CMDS];
-static int    s_cmd_count  = 0;
-static int    s_cmd_cursor = 0;
-static int    s_wait_left  = 0;
-static int    s_exit_code  = -1;
-static int    s_loaded     = 0;
-static int    s_trigger_override = 0; /* 1 = script controls zapper trigger */
+#define SCRIPT_INITIAL_CAP 4096
+#define SCRIPT_MAX_CMDS    1048576
+static Cmd    *s_cmds        = NULL;
+static int     s_cmd_cap     = 0;
+static int     s_cmd_count   = 0;
+static int     s_cmd_cursor  = 0;
+static int     s_wait_left   = 0;
+static int     s_exit_code   = -1;
+static int     s_loaded      = 0;
+static int     s_strict_mode = 0;
+static int     s_trigger_override = 0; /* 1 = script controls zapper trigger */
 static uint8_t s_buttons_held = 0;
 static uint8_t s_extra_buttons[3];
 static char   s_shot_pending[128] = {0};
@@ -96,13 +99,53 @@ static void trim(char *s) {
     if (start != s) memmove(s, start, strlen(start) + 1);
 }
 
+static int script_ensure_cap(int needed) {
+    if (needed <= s_cmd_cap) return 1;
+    if (needed > SCRIPT_MAX_CMDS) {
+        fprintf(stderr, "[Script] Error: script exceeds maximum command limit (%d)\n",
+                SCRIPT_MAX_CMDS);
+        return 0;
+    }
+    int new_cap = (s_cmd_cap > 0) ? s_cmd_cap : SCRIPT_INITIAL_CAP;
+    while (new_cap < needed) {
+        if (new_cap >= SCRIPT_MAX_CMDS / 2) {
+            new_cap = SCRIPT_MAX_CMDS;
+            break;
+        }
+        new_cap *= 2;
+    }
+    Cmd *grown = (Cmd *)realloc(s_cmds, (size_t)new_cap * sizeof(Cmd));
+    if (!grown) {
+        fprintf(stderr, "[Script] Error: out of memory growing command buffer to %d entries\n",
+                new_cap);
+        return 0;
+    }
+    s_cmds = grown;
+    s_cmd_cap = new_cap;
+    return 1;
+}
+
+static int script_strict_from_env(void) {
+    const char *e = getenv("NESRECOMP_SCRIPT_STRICT");
+    if (!e || !*e) return 0;
+    if (strcmp(e, "0") == 0 || strcmp(e, "off") == 0 ||
+        strcmp(e, "OFF") == 0 || strcmp(e, "false") == 0 ||
+        strcmp(e, "FALSE") == 0) {
+        return 0;
+    }
+    return 1;
+}
+
 int script_load(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) { fprintf(stderr, "[Script] Cannot open: %s\n", path); return 0; }
 
-    char line[256];
+    s_strict_mode = script_strict_from_env();
+    s_loaded = 0;
     s_cmd_count = 0;
-    while (fgets(line, sizeof(line), f) && s_cmd_count < MAX_CMDS) {
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
         /* Strip comment */
         char *hash = strchr(line, '#');
         if (hash) *hash = '\0';
@@ -162,12 +205,16 @@ int script_load(const char *path) {
             c.type = CMD_ASSERT_RAM8;
             c.iarg = (int)strtol(arg1, NULL, 16) & 0x7FF;
             c.barg = (uint8_t)strtol(arg2, NULL, 16);
-            if (n >= 4) {
-                /* message is everything after addr and value */
+            if (n >= 3) {
+                /* message is everything after tok, addr, and value */
                 const char *p = line;
-                for (int skip = 0; skip < 3 && *p; p++)
-                    if (*p == ' ') { skip++; while(*p == ' ') p++; break; }
-                strncpy(c.sarg, p, sizeof(c.sarg)-1);
+                int skip = 0;
+                while (*p && skip < 3) {
+                    while (*p && !isspace((unsigned char)*p)) p++;
+                    while (*p && isspace((unsigned char)*p)) p++;
+                    skip++;
+                }
+                if (*p) strncpy(c.sarg, p, sizeof(c.sarg) - 1);
             }
         } else if (strcmp(tok, "WRITE_RAM8") == 0 && n >= 3) {
             c.type = CMD_WRITE_RAM8;
@@ -212,6 +259,12 @@ int script_load(const char *path) {
             fprintf(stderr, "[Script] Unknown command: %s\n", tok);
             continue;
         }
+        if (!script_ensure_cap(s_cmd_count + 1)) {
+            fclose(f);
+            s_cmd_count = 0;
+            s_loaded = 0;
+            return 0;
+        }
         s_cmds[s_cmd_count++] = c;
     }
     fclose(f);
@@ -237,6 +290,7 @@ void script_tick(uint64_t frame, const uint8_t *ram) {
             if (s_wait_left == 0) {
                 if (c->iarg <= 0) { s_cmd_cursor++; continue; }
                 s_wait_left = c->iarg;
+                return;
             }
             s_wait_left--;
             if (s_wait_left > 0) return;
@@ -260,6 +314,12 @@ void script_tick(uint64_t frame, const uint8_t *ram) {
                 fprintf(stderr, "[Script] WAIT_RAM8 $%03X==%02X TIMEOUT (got %02X)\n",
                         c->iarg, c->barg, actual);
                 s_wait_predicate_start_frame = UINT64_MAX;
+                if (s_strict_mode) {
+                    extern int g_nes_expected_exit;
+                    g_nes_expected_exit = 1;
+                    s_exit_code = 1;
+                    return;
+                }
                 s_cmd_cursor++;
             }
             return;
@@ -293,6 +353,12 @@ void script_tick(uint64_t frame, const uint8_t *ram) {
                         actual_name ? actual_name : "<inactive>",
                         foreign ? foreign->state_frame : 0u);
                 s_wait_predicate_start_frame = UINT64_MAX;
+                if (s_strict_mode) {
+                    extern int g_nes_expected_exit;
+                    g_nes_expected_exit = 1;
+                    s_exit_code = 1;
+                    return;
+                }
                 s_cmd_cursor++;
             }
             return;
@@ -359,12 +425,19 @@ void script_tick(uint64_t frame, const uint8_t *ram) {
                 return;
             case CMD_ASSERT_RAM8: {
                 uint8_t actual = ram[c->iarg & 0x7FF];
-                if (actual != c->barg)
+                if (actual != c->barg) {
                     fprintf(stderr, "[Script] ASSERT FAIL: $%03X expected %02X got %02X %s\n",
                             c->iarg, c->barg, actual, c->sarg);
-                else
+                    if (s_strict_mode) {
+                        extern int g_nes_expected_exit;
+                        g_nes_expected_exit = 1;
+                        s_exit_code = 1;
+                        return;
+                    }
+                } else {
                     printf("[Script] ASSERT OK: $%03X==%02X %s\n",
                            c->iarg, c->barg, c->sarg);
+                }
                 break;
             }
             case CMD_WRITE_RAM8:

@@ -1700,6 +1700,13 @@ static void smoke_write_results(void) {
     if (!f) f = stdout;
     fprintf(f, "{\n");
     fprintf(f, "  \"frames_run\": %llu,\n", (unsigned long long)g_frame_count);
+    {
+        NesInterpStats ist;
+        nes_interp_get_stats(&ist);
+        fprintf(f, "  \"interp_instrs\": %llu,\n", (unsigned long long)ist.instrs_total);
+        fprintf(f, "  \"interp_runs\": %llu,\n", (unsigned long long)ist.runs);
+        fprintf(f, "  \"interp_watchdog_trips\": %llu,\n", (unsigned long long)ist.watchdog_trips);
+    }
     fprintf(f, "  \"dispatch_miss_count\": %u,\n", g_miss_count_any);
     fprintf(f, "  \"dispatch_miss_unique\": %u,\n",
             (unsigned)g_miss_unique_total);
@@ -2391,7 +2398,8 @@ void nes_vblank_callback(void) {
         btn &= (uint8_t)~s_post_overlay_btn_mask[0];
 
         /* Recording: capture combined input before script override */
-        record_tick(g_frame_count, btn, turbo_active());
+        if (runtime_get_vblank_depth() <= 1)
+            record_tick(g_frame_count, btn, turbo_active());
 
         /* Script override: if a script is loaded, use its button state */
         int sp = script_get_buttons();
@@ -2415,6 +2423,13 @@ void nes_vblank_callback(void) {
 
 smoke_skip_input:
 
+    /* Nested callbacks resolve guest spin-waits but do not present or advance
+     * g_frame_count, so consuming WAIT commands there runs scripts ahead.
+     * Run script_tick before reading script buttons so HOLD/RELEASE emitted
+     * by record_tick() on frame F take effect on frame F. */
+    if (runtime_get_vblank_depth() <= 1)
+        script_tick(g_frame_count, g_ram);
+
     if (headless_run_active()) {
         int sp = script_get_buttons();
         if (sp >= 0) g_controller1_buttons = (uint8_t)sp;
@@ -2428,11 +2443,6 @@ smoke_skip_input:
         if (p==2) { if(sp>=0) g_controller2_buttons=(uint8_t)sp; }
         else if(sp>=0) g_logical_input[p-1]=(uint8_t)sp;
     }
-
-    /* Nested callbacks resolve guest spin-waits but do not present or advance
-     * g_frame_count, so consuming WAIT commands there runs scripts ahead. */
-    if (runtime_get_vblank_depth() <= 1)
-        script_tick(g_frame_count, g_ram);
 
     /* TCP debug server: poll for commands each frame. Polled in smoke mode
      * too — headless runs are the main consumer of automated TCP probes,
@@ -3526,7 +3536,14 @@ int nesrecomp_runner_run(int argc, char *argv[]) {
 
     if (s_loadstate_path) savestate_load(s_loadstate_path);
     if (s_record_path) { record_open(s_record_path); atexit(record_close); }
-    if (s_script_path) script_load(s_script_path);
+    if (s_script_path && !script_load(s_script_path)) {
+        if (s_smoke_frames || s_benchmark_frames || getenv("NESRECOMP_SCRIPT_STRICT")) {
+            fprintf(stderr, "[Script] Aborting because input script failed to load: %s\n",
+                    s_script_path);
+            nesrecomp_expect_process_exit();
+            exit(2);
+        }
+    }
 
     /* Dot-accurate PPU (opt-in, EXPERIMENTAL): reads NESRECOMP_DOT_PPU and
      * registers the framebuffer. No-op (per-frame renderer) unless set. */
